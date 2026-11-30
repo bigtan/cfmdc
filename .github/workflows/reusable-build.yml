@@ -130,7 +130,7 @@ jobs:
           - os: windows-latest
             triplet: x64-windows-static
             vcpkg_cache_path: C:\Users\runneradmin\AppData\Local\vcpkg\archives
-            cmake_args: "-DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_C_COMPILER=clang-cl"
+            cmake_args: "-DCMAKE_CXX_COMPILER=cl"
 
     env:
       BUILD_TYPE: Release

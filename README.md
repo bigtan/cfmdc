@@ -3,7 +3,7 @@
 CFMDC is a C++23 market data recorder for China futures and options using the CTP API.
 It focuses on zero-copy lock-free ingestion, high-ratio columnar Parquet storage, and automated production operations.
 
-Current project version: `0.1.9`.
+Current project version: `0.2.0`.
 
 ## Highlights
 

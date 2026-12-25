@@ -22,7 +22,7 @@ endif()
 
 include(FindVCPKG)
 
-set(CFMDC_PROJECT_VERSION "0.1.9")
+set(CFMDC_PROJECT_VERSION "0.2.0")
 option(CFMDC_BUILD_TESTS "Build unit tests" ON)
 if(CFMDC_BUILD_TESTS)
     list(APPEND VCPKG_MANIFEST_FEATURES tests)

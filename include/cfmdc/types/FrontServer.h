@@ -1,18 +1,17 @@
 #pragma once
 
-#include <cstddef>
 #include <string>
 #include <utility>
 
 #include "cfmdc/utils/Error.h"
+#include "cfmdc/utils/Helpers.h"
 
 namespace cfmdc
 {
 
 /// @brief Front server configuration with builder pattern
-/// @details Encapsulates all configuration needed to connect to a CTP front
-/// server
-///          Uses builder pattern for flexible and validated construction
+/// @details Encapsulates all configuration needed to connect to a CTP front server.
+///          Uses builder pattern for flexible and validated construction.
 class FrontServer
 {
   public:
@@ -21,6 +20,17 @@ class FrontServer
     {
       public:
         Builder() = default;
+
+        ~Builder()
+        {
+            secure_scrub_string(password_);
+            secure_scrub_string(auth_code_);
+        }
+
+        Builder(const Builder &) = default;
+        Builder &operator=(const Builder &) = default;
+        Builder(Builder &&) noexcept = default;
+        Builder &operator=(Builder &&) noexcept = default;
 
         Builder &md_url(std::string url)
         {
@@ -48,6 +58,7 @@ class FrontServer
 
         Builder &password(std::string pwd)
         {
+            secure_scrub_string(password_);
             password_ = std::move(pwd);
             return *this;
         }
@@ -60,6 +71,7 @@ class FrontServer
 
         Builder &auth_code(std::string code)
         {
+            secure_scrub_string(auth_code_);
             auth_code_ = std::move(code);
             return *this;
         }
@@ -127,6 +139,16 @@ class FrontServer
         friend class FrontServer;
     };
 
+    ~FrontServer()
+    {
+        clear_secrets();
+    }
+
+    FrontServer(const FrontServer &) = default;
+    FrontServer &operator=(const FrontServer &) = default;
+    FrontServer(FrontServer &&) noexcept = default;
+    FrontServer &operator=(FrontServer &&) noexcept = default;
+
     // Getters
     const std::string &md_url() const noexcept
     {
@@ -160,6 +182,7 @@ class FrontServer
     {
         return app_id_;
     }
+
     /// @brief Validate the server configuration
     /// @return true if all required fields are non-empty
     bool validate() const noexcept
@@ -168,22 +191,17 @@ class FrontServer
                !user_product_info_.empty() && !auth_code_.empty() && !app_id_.empty();
     }
 
+    /// @brief Scrub auth_code alone (for sessions like MdSpi that only require Password)
+    void clear_auth_code() noexcept
+    {
+        secure_scrub_string(auth_code_);
+    }
+
     /// @brief Scrub sensitive credentials from memory before clearing
     void clear_secrets() noexcept
     {
-        auto scrub = [](std::string &secret) noexcept {
-            if (!secret.empty())
-            {
-                volatile char *ptr = secret.data();
-                for (size_t i = 0; i < secret.size(); ++i)
-                {
-                    ptr[i] = '\0';
-                }
-            }
-            secret.clear();
-        };
-        scrub(password_);
-        scrub(auth_code_);
+        secure_scrub_string(password_);
+        secure_scrub_string(auth_code_);
     }
 
   private:

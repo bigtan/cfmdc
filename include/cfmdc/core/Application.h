@@ -47,16 +47,14 @@ class Application
     void run();
 
   private:
-    void setup_file_limits();
     void ensure_flow_directory();
-    void parse_subscription_list(std::vector<std::string> &instruments);
     bool query_instruments(const std::vector<std::string> &requested);
     bool subscribe_market_data();
     WaitStatus wait_for_initialization(
         const std::function<InitializationResult(std::chrono::milliseconds)> &wait_for_result,
         std::string_view operation);
 
-    // Multi-server support
+    // Multi-server startup failover (strict primary -> backup priority)
     bool init_trader_with_retry();
     bool init_md_with_retry();
 

@@ -5,29 +5,29 @@
     "args",
     "spdlog",
     "tomlplusplus",
-    "catch2"
+    {
+      "name": "arrow",
+      "features": [
+        "filesystem",
+        "parquet"
+      ],
+      "platform": "staticcrt"
+    },
+    {
+      "name": "arrow",
+      "features": [
+        "filesystem",
+        "parquet",
+        "mimalloc"
+      ],
+      "platform": "!staticcrt"
+    }
   ],
   "features": {
-    "parquet": {
-      "description": "Enable Arrow and Parquet storage dependencies",
+    "tests": {
+      "description": "Build Catch2 unit test suite",
       "dependencies": [
-        {
-          "name": "arrow",
-          "features": [
-            "filesystem",
-            "parquet"
-          ],
-          "platform": "staticcrt"
-        },
-        {
-          "name": "arrow",
-          "features": [
-            "filesystem",
-            "parquet",
-            "mimalloc"
-          ],
-          "platform": "!staticcrt"
-        }
+        "catch2"
       ]
     }
   }

@@ -4,10 +4,13 @@
 
 #include <args.hxx>
 #include <chrono>
+#include <ctime>
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <print>
 #include <string>
+#include <utility>
 
 #include "cfmdc/core/Application.h"
 #include "cfmdc/utils/Constants.h"
@@ -15,18 +18,45 @@
 namespace
 {
 
+/// @brief Compute host-local (hour, minute) corresponding to 06:00 Asia/Shanghai (UTC+8)
+///        so log rotation occurs at 06:00 CST even inside UTC containers without TZ set.
+std::pair<int, int> china_0600_in_host_localtime() noexcept
+{
+    // 2025-01-01 22:00:00 UTC == 2025-01-02 06:00:00 UTC+8 (Asia/Shanghai has no DST)
+    const auto ref_tp = std::chrono::sys_days{std::chrono::year{2025} / 1 / 1} + std::chrono::hours{22};
+    const std::time_t ref_time = std::chrono::system_clock::to_time_t(ref_tp);
+    std::tm local_tm{};
+#ifdef _WIN32
+    if (localtime_s(&local_tm, &ref_time) == 0)
+#else
+    if (localtime_r(&ref_time, &local_tm) != nullptr)
+#endif
+    {
+        return {local_tm.tm_hour, local_tm.tm_min};
+    }
+    return {6, 0};
+}
+
 /// @brief Log to console and a rotating file so incidents can be analyzed after the fact
 void setup_logging()
 {
     try
     {
+#ifndef _WIN32
+        std::error_code ec;
+        std::filesystem::create_directories("logs", ec);
+        if (!ec)
+        {
+            std::filesystem::permissions("logs", std::filesystem::perms::owner_all, ec);
+        }
+#endif
         auto console_sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
-        // Daily file (logs/cfmdc_YYYY-MM-DD.log), 30 days retention. Rotate at 06:00
-        // so a night session crossing midnight stays in one file, grouped with the
-        // following day session (matches the trading day).
-        auto file_sink = std::make_shared<spdlog::sinks::daily_file_sink_mt>("logs/cfmdc.log", 6, 0, false, 30);
-        auto logger =
-            std::make_shared<spdlog::logger>("cfmdc", spdlog::sinks_init_list{console_sink, file_sink});
+        // Daily file (logs/cfmdc_YYYY-MM-DD.log), 30 days retention. Rotate at 06:00 UTC+8
+        // so a night session crossing midnight stays in one file regardless of host TZ.
+        const auto [rot_hour, rot_min] = china_0600_in_host_localtime();
+        auto file_sink =
+            std::make_shared<spdlog::sinks::daily_file_sink_mt>("logs/cfmdc.log", rot_hour, rot_min, false, 30);
+        auto logger = std::make_shared<spdlog::logger>("cfmdc", spdlog::sinks_init_list{console_sink, file_sink});
         logger->flush_on(spdlog::level::warn);
         spdlog::set_default_logger(std::move(logger));
         spdlog::flush_every(std::chrono::seconds(3));

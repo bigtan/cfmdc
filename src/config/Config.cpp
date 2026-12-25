@@ -11,6 +11,7 @@
 #include <format>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <ranges>
 #include <utility>
 
@@ -27,19 +28,6 @@ namespace cfmdc
 namespace
 {
 
-void scrub_string(std::string &value) noexcept
-{
-    if (!value.empty())
-    {
-        volatile char *ptr = value.data();
-        for (size_t i = 0; i < value.size(); ++i)
-        {
-            ptr[i] = '\0';
-        }
-    }
-    value.clear();
-}
-
 std::optional<std::string> read_non_empty_env(const char *name)
 {
 #ifdef _WIN32
@@ -52,12 +40,7 @@ std::optional<std::string> read_non_empty_env(const char *name)
     const auto free_and_scrub = [](char *ptr) noexcept {
         if (ptr)
         {
-            const size_t n = std::strlen(ptr);
-            volatile char *vptr = ptr;
-            for (size_t i = 0; i < n; ++i)
-            {
-                vptr[i] = '\0';
-            }
+            secure_zero_memory(ptr, std::strlen(ptr));
             std::free(ptr);
         }
     };
@@ -74,7 +57,7 @@ std::optional<std::string> read_non_empty_env(const char *name)
 
     if (value.empty() || std::ranges::all_of(value, [](unsigned char c) { return std::isspace(c) != 0; }))
     {
-        scrub_string(value);
+        secure_scrub_string(value);
         return std::nullopt;
     }
     return value;
@@ -92,11 +75,11 @@ struct EnvCredentialOverrides
     {
         if (password)
         {
-            scrub_string(*password);
+            secure_scrub_string(*password);
         }
         if (auth_code)
         {
-            scrub_string(*auth_code);
+            secure_scrub_string(*auth_code);
         }
     }
 };
@@ -112,37 +95,36 @@ EnvCredentialOverrides load_env_credential_overrides()
     return overrides;
 }
 
-StorageMode parse_storage_mode(const toml::table &history_table)
+void validate_legacy_storage_keys(const toml::table &history_table)
 {
-    if (!history_table.contains("StorageMode"))
+    if (history_table.contains("StorageMode"))
     {
-        return StorageMode::CSV;
+        const toml::node *mode_node = history_table.get("StorageMode");
+        if (!mode_node || !mode_node->is_string())
+        {
+            throw ConfigException("History.StorageMode must be \"Parquet\" (CSV and Hybrid modes have been removed)");
+        }
+
+        const std::string &raw_mode = mode_node->as_string()->get();
+        std::string mode_str = raw_mode;
+        std::ranges::transform(mode_str, mode_str.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+        if (mode_str != "parquet")
+        {
+            throw ConfigException(std::format(
+                "Unsupported History.StorageMode '{}': CSV and Hybrid modes have been removed; only Parquet is "
+                "supported",
+                raw_mode));
+        }
+
+        spdlog::warn("History.StorageMode is deprecated and can be removed (Parquet is now the sole storage engine)");
     }
 
-    const toml::node *mode_node = history_table.get("StorageMode");
-    if (!mode_node || !mode_node->is_string())
+    if (history_table.contains("CSVPath"))
     {
-        throw ConfigException("History.StorageMode must be a string");
+        spdlog::warn("History.CSVPath is deprecated and ignored (CSV storage has been removed)");
     }
-
-    const std::string &raw_mode = mode_node->as_string()->get();
-    std::string mode_str = raw_mode;
-    std::ranges::transform(mode_str, mode_str.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-
-    if (mode_str == "parquet")
-    {
-        return StorageMode::PARQUET;
-    }
-    if (mode_str == "hybrid")
-    {
-        return StorageMode::HYBRID;
-    }
-    if (mode_str == "csv")
-    {
-        return StorageMode::CSV;
-    }
-
-    throw ConfigException(std::format("Unsupported History.StorageMode: {}", raw_mode));
 }
 
 size_t parse_parquet_row_group_size(const toml::table &history_table)
@@ -171,29 +153,26 @@ size_t parse_parquet_row_group_size(const toml::table &history_table)
     return static_cast<size_t>(value);
 }
 
-int parse_init_timeout(const toml::table *app_table)
+int parse_bounded_timeout(const toml::table *app_table, std::string_view key, int64_t default_val, int64_t min_val,
+                          int64_t max_val)
 {
-    constexpr int64_t kDefaultInitTimeout = 60;
-    constexpr int64_t kMinInitTimeout = 1;
-    constexpr int64_t kMaxInitTimeout = 3600;
-
-    if (!app_table || !app_table->contains("InitTimeout"))
+    if (!app_table || !app_table->contains(key))
     {
-        return static_cast<int>(kDefaultInitTimeout);
+        return static_cast<int>(default_val);
     }
 
-    const toml::node *node = app_table->get("InitTimeout");
+    const toml::node *node = app_table->get(key);
     if (!node || !node->is_integer())
     {
         throw ConfigException(
-            std::format("Application.InitTimeout must be an integer between {} and {}", kMinInitTimeout, kMaxInitTimeout));
+            std::format("Application.{} must be an integer between {} and {}", key, min_val, max_val));
     }
 
     const int64_t value = node->as_integer()->get();
-    if (value < kMinInitTimeout || value > kMaxInitTimeout)
+    if (value < min_val || value > max_val)
     {
-        throw ConfigException(std::format("Application.InitTimeout must be an integer between {} and {}, got {}",
-                                          kMinInitTimeout, kMaxInitTimeout, value));
+        throw ConfigException(
+            std::format("Application.{} must be an integer between {} and {}, got {}", key, min_val, max_val, value));
     }
     return static_cast<int>(value);
 }
@@ -204,7 +183,8 @@ int parse_worker_core(const toml::node &node, std::string_view key_name)
     {
         const std::string &raw = node.as_string()->get();
         std::string lower = raw;
-        std::ranges::transform(lower, lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        std::ranges::transform(lower, lower.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         if (lower == "auto")
         {
             return -2;
@@ -225,17 +205,17 @@ int parse_worker_core(const toml::node &node, std::string_view key_name)
     throw ConfigException(std::format("{} must be \"auto\" or an integer >= -1", key_name));
 }
 
-bool parse_include_options(const toml::table *app_table)
+bool parse_bool_option(const toml::table *app_table, std::string_view key, bool default_val)
 {
-    if (!app_table || !app_table->contains("IncludeOptions"))
+    if (!app_table || !app_table->contains(key))
     {
-        return false;
+        return default_val;
     }
 
-    const toml::node *node = app_table->get("IncludeOptions");
+    const toml::node *node = app_table->get(key);
     if (!node || !node->is_boolean())
     {
-        throw ConfigException("Application.IncludeOptions must be a boolean");
+        throw ConfigException(std::format("Application.{} must be a boolean", key));
     }
     return node->as_boolean()->get();
 }
@@ -399,7 +379,6 @@ Config::Config(const std::string &config_file)
 {
     try
     {
-        // Keep the parsed TOML table local so plaintext secrets do not remain in memory.
         const toml::table config = toml::parse_file(config_file);
 
         const auto front = config["Front"];
@@ -422,52 +401,32 @@ Config::Config(const std::string &config_file)
         }
         const toml::table *app_table = application ? application.as_table() : nullptr;
 
-        // Parse and validate History settings
-        storage_mode_ = parse_storage_mode(history_table);
-        const bool needs_csv = storage_mode_ == StorageMode::CSV || storage_mode_ == StorageMode::HYBRID;
-        const bool needs_parquet = storage_mode_ == StorageMode::PARQUET || storage_mode_ == StorageMode::HYBRID;
+        // Parse and validate History settings (Parquet-only engine)
+        validate_legacy_storage_keys(history_table);
 
-#ifndef CFMDC_ENABLE_PARQUET
-        if (needs_parquet)
-        {
-            throw ConfigException("History.StorageMode requires a build with Parquet support");
-        }
-#endif
-
-        if (history_table.contains("CSVPath"))
-        {
-            const toml::node *node = history_table.get("CSVPath");
-            if (!node || !node->is_string())
-            {
-                throw ConfigException("History.CSVPath must be a string");
-            }
-            csv_path_template_ = node->as_string()->get();
-        }
-        if (needs_csv && !csv_path_template_.has_value())
-        {
-            throw ConfigException("Missing required field: History.CSVPath");
-        }
-
-        if (history_table.contains("ParquetPath"))
-        {
-            const toml::node *node = history_table.get("ParquetPath");
-            if (!node || !node->is_string())
-            {
-                throw ConfigException("History.ParquetPath must be a string");
-            }
-            parquet_path_template_ = node->as_string()->get();
-        }
-        if (needs_parquet && !parquet_path_template_.has_value())
+        if (!history_table.contains("ParquetPath"))
         {
             throw ConfigException("Missing required field: History.ParquetPath");
+        }
+        const toml::node *parquet_path_node = history_table.get("ParquetPath");
+        if (!parquet_path_node || !parquet_path_node->is_string())
+        {
+            throw ConfigException("History.ParquetPath must be a string");
+        }
+        parquet_path_template_ = parquet_path_node->as_string()->get();
+        if (parquet_path_template_.empty())
+        {
+            throw ConfigException("History.ParquetPath cannot be empty");
         }
 
         parquet_row_group_size_ = parse_parquet_row_group_size(history_table);
 
         // Parse and validate Application settings
         flow_path_ = parse_flow_path(app_table);
-        init_timeout_ = parse_init_timeout(app_table);
-        include_options_ = parse_include_options(app_table);
+        init_timeout_ = parse_bounded_timeout(app_table, "InitTimeout", 60, 1, 3600);
+        disconnect_timeout_ = parse_bounded_timeout(app_table, "DisconnectTimeout", 60, 0, 3600);
+        include_options_ = parse_bool_option(app_table, "IncludeOptions", false);
+        filter_update_time_ = parse_bool_option(app_table, "FilterUpdateTime", true);
 
         if (app_table && app_table->contains("WorkerThreadCore"))
         {
@@ -481,12 +440,9 @@ Config::Config(const std::string &config_file)
 
         if (app_table && app_table->contains("ParquetWorkerThreadCore"))
         {
-            parquet_worker_thread_core_ =
-                parse_worker_core(*app_table->get("ParquetWorkerThreadCore"), "Application.ParquetWorkerThreadCore");
-        }
-        else
-        {
-            parquet_worker_thread_core_ = (worker_thread_core_ == -2) ? -2 : -1;
+            (void)parse_worker_core(*app_table->get("ParquetWorkerThreadCore"), "Application.ParquetWorkerThreadCore");
+            spdlog::warn("Application.ParquetWorkerThreadCore is deprecated and ignored; unified Parquet worker uses "
+                         "Application.WorkerThreadCore");
         }
 
         subscription_list_ = parse_subscription_list(app_table, front);
@@ -516,6 +472,19 @@ Config::Config(const std::string &config_file)
     catch (const std::exception &e)
     {
         throw ConfigException(std::format("Failed to load config file {}: {}", config_file, e.what()));
+    }
+}
+
+Config::~Config()
+{
+    clear_secrets();
+}
+
+void Config::clear_secrets() noexcept
+{
+    for (auto &server : front_servers_)
+    {
+        server.clear_secrets();
     }
 }
 
@@ -552,30 +521,17 @@ std::string Config::resolve_path_placeholders(const std::string &path_template, 
     return result;
 }
 
-std::filesystem::path Config::csv_path(const std::string &trading_day) const
-{
-    if (!is_valid_trading_day(trading_day))
-    {
-        throw ConfigException(std::format("Invalid trading day '{}': expected YYYYMMDD", trading_day));
-    }
-    if (!csv_path_template_.has_value())
-    {
-        throw ConfigException("Missing or invalid required field: History.CSVPath");
-    }
-    return std::filesystem::path(resolve_path_placeholders(*csv_path_template_, trading_day));
-}
-
 std::filesystem::path Config::parquet_path(const std::string &trading_day) const
 {
     if (!is_valid_trading_day(trading_day))
     {
         throw ConfigException(std::format("Invalid trading day '{}': expected YYYYMMDD", trading_day));
     }
-    if (!parquet_path_template_.has_value())
+    if (parquet_path_template_.empty())
     {
         throw ConfigException("Missing or invalid required field: History.ParquetPath");
     }
-    return std::filesystem::path(resolve_path_placeholders(*parquet_path_template_, trading_day));
+    return std::filesystem::path(resolve_path_placeholders(parquet_path_template_, trading_day));
 }
 
 } // namespace cfmdc

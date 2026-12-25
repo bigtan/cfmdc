@@ -1,20 +1,18 @@
 # CFMDC - CTP Market Data Recorder
 
-CFMDC is a C++23 market data recorder for China futures using the CTP API.
-It focuses on high-throughput ingestion, async storage, and production-friendly
-operations.
+CFMDC is a C++23 market data recorder for China futures and options using the CTP API.
+It focuses on zero-copy lock-free ingestion, high-ratio columnar Parquet storage, and automated production operations.
 
 Current project version: `0.1.9`.
 
 ## Highlights
 
-- Multi-front retry for Trader and Market Data sessions, with split `flow/td` & `flow/md` directories and immediate `TraderSpi` teardown after startup query to release the TD session slot
-- Single-shot full-market `ReqQryInstrument("")` with local filtering (`SubList`, `IncludeOptions`) and instrument ID safety validation
-- Environment variable credential overrides (`CFMDC_BROKER_ID`, `CFMDC_USER_ID`, `CFMDC_PASSWORD`, `CFMDC_AUTH_CODE`, `CFMDC_APP_ID`)
-- Async storage pipeline with compact `MarketTick` snapshots, lock-free SPSC queues, and cpuset-aware thread affinity (`WorkerThreadCore`, `ParquetWorkerThreadCore`)
-- CSV / Parquet / Hybrid storage modes with the exact 43 CTP columns (ending with `ActionDay`), empty CSV / Parquet `NULL` for invalid CTP prices, preserved `0.0`, and full-precision decimal `Turnover`
-- Fixed `UTC+8` (`Asia/Shanghai`) startup window and `ActionDay` calculation (safe in UTC Docker containers without `TZ`)
-- Modern CMake (`cfmdc_storage` / `cfmdc_core` static targets) + vcpkg manifest workflow
+- Strict primary-to-backup multi-front failover at startup, split `flow/td` & `flow/md` directories, immediate `TraderSpi` teardown after startup query to release the TD session slot, and mid-session `DisconnectTimeout` (gracefully seals Parquet and exits so your supervisor fails over to a backup front)
+- Single-shot full-market `ReqQryInstrument("")` with local filtering (`SubList`, `IncludeOptions`), batched `SubscribeMarketData` requests, and full 81-byte `InstrumentID` + `ExchangeID` safety validation
+- Environment variable credential overrides (`CFMDC_BROKER_ID`, `CFMDC_USER_ID`, `CFMDC_PASSWORD`, `CFMDC_AUTH_CODE`, `CFMDC_APP_ID`) and immediate post-startup memory scrubbing of unused secrets
+- Pure Parquet async storage pipeline: zero-intermediate-copy `LockFreeQueue<MarketTick, 65536>` (`try_emplace`), cpuset-aware thread affinity (`WorkerThreadCore`), zero-allocation index-permutation stable sorting by `InstrumentID`, `BYTE_STREAM_SPLIT` float64 encoding, and ZSTD level 3 compression
+- Exact 43 CTP columns (ending with `ActionDay`), Parquet `NULL` for invalid CTP sentinel prices (`DBL_MAX`, `-DBL_MAX`, `NaN`, `±Inf`), and preserved `0.0` / negative spread prices
+- Fixed `UTC+8` (`Asia/Shanghai`) startup session window, `ActionDay` calculation, and `06:00 CST` daily log rotation (safe in UTC Docker containers without `TZ`), with optional `FilterUpdateTime = false` override for 7x24 replay environments
 
 ## Quick Start
 
@@ -62,37 +60,15 @@ cmake --build build
 
 - GitHub CI and Release Linux archives (`cfmdc-*-x64-linux.tar.gz`) are built
   and tested in Debian 13 containers with Clang and the system libstdc++.
-  The packaged binary is also checked in a clean Debian 13 container before upload.
   Run these archives on Debian 13 amd64 with `libstdc++6` and `libgcc-s1`
   installed; keep the bundled CTP `.so` files beside `cfmdc`.
-- On Linux, CMake only defaults to `clang`/`clang++` if `CMAKE_C_COMPILER`/`CMAKE_CXX_COMPILER`
-  and `CC`/`CXX` are unset, without forcing overrides.
-- On Windows (`x64-windows-static`), `vcpkg.json` builds Arrow without `mimalloc`,
-  and CMake no longer explicitly finds or links `mimalloc` (`Arrow::arrow_static`
-  manages its own transitive allocator dependencies).
 - Output binary: `build/bin/cfmdc` (`build\bin\cfmdc.exe` on Windows)
-- Default build enables x86-64-v3 (AVX2). Disable if you need older CPUs:
+- Default build enables x86-64-v3 (AVX2). Disable for older CPUs:
   `-DCFMDC_ENABLE_ARCH_V3=OFF`
-- Disable Parquet if Arrow is not available: `-DCFMDC_ENABLE_PARQUET=OFF`
-  (only `StorageMode=CSV` is accepted in that build)
 
 ## Configuration
 
-Create `config.toml` from the example and edit it.
-
-Windows:
-
-```powershell
-Copy-Item config.toml.example config.toml
-```
-
-Linux:
-
-```bash
-cp config.toml.example config.toml
-```
-
-Minimal example:
+Create `config.toml` from `config.toml.example` and edit it:
 
 ```toml
 [[Front]]
@@ -106,22 +82,20 @@ AuthCode = "your_auth_code"
 AppID = "your_app_id"
 
 [History]
-StorageMode = "Parquet"
-CSVPath = "./data/csv/{tradingday}"
 ParquetPath = "./data/parquet/{tradingday}"
 ParquetRowGroupSize = 200000
 
 [Application]
 InitTimeout = 60
+DisconnectTimeout = 60 # 0 = disabled; >0 seals Parquet & exits after N seconds disconnected for supervisor failover
 FlowPath = "./flow" # Splits internally into <FlowPath>/td and <FlowPath>/md
 SubList = "null" # "null" = all queried contracts, or "rb2505|IC2501"
 IncludeOptions = false # Set true to include options alongside futures
+FilterUpdateTime = true # Default automated window filter; set false for 7x24 replay testing
 WorkerThreadCore = "auto" # -1, "auto", or core index (default: -1)
-ParquetWorkerThreadCore = "auto" # Defaults to "auto" (-2) if WorkerThreadCore="auto", else -1
 ```
 
-Placeholders supported in `CSVPath` and `ParquetPath`:
-`{tradingday}`, `{year}`, `{month}`, `{day}`.
+Placeholders supported in `ParquetPath`: `{tradingday}`, `{year}`, `{month}`, `{day}`.
 
 Environment variable credential overrides (take precedence over `Front` fields when set):
 `CFMDC_BROKER_ID`, `CFMDC_USER_ID`, `CFMDC_PASSWORD`, `CFMDC_AUTH_CODE`, `CFMDC_APP_ID`.
@@ -140,55 +114,13 @@ Environment variable credential overrides (take precedence over `Front` fields w
 ./build/bin/cfmdc --version
 ```
 
-Version metadata is managed from a single source in `CMakeLists.txt` via
-`CFMDC_PROJECT_VERSION`, then propagated to the binary and tests through CMake.
-
 ## Deployment Notes
 
-- The application is designed to run for a single trading session: start it
-  before the session begins and restart it for the next one (TradingDay and
-  storage paths are fixed at startup).
-- Startup session window and `ActionDay` calculations use fixed `UTC+8`
-  (`Asia/Shanghai`) calendar math independent of host timezone, making UTC
-  Docker containers safe without setting `TZ`.
-- `FlowPath` is split into `<FlowPath>/td` and `<FlowPath>/md`, and `TraderSpi`
-  is torn down immediately after the startup instrument query to release the TD
-  session slot.
-- Front server retry walks the configured server list once. Run cfmdc under a
-  process supervisor (systemd `Restart=on-failure`, NSSM, etc.) for automatic
-  recovery after a failed start or a crash.
-- `config.toml` contains account credentials. It is excluded from version
-  control via `.gitignore`; restrict file permissions (e.g. `chmod 600` —
-  `cmake --install` installs `config.toml` with owner-only read/write
-  permissions), or supply credentials via `CFMDC_*` environment variables.
-- CSV/Hybrid modes raise the process file handle limit (`FILE_HANDLE_LIMIT = 8192`).
-- Pipeline statistics (`stored`, `csv`, `parquet`, `ingress_queue`,
-  `parquet_queue`, `filtered`, `invalid`, `dropped`, `write_failures`,
-  `csv_flushes`) are logged once per minute; non-zero `invalid`, `dropped`, or
-  `write_failures` values need investigation (`filtered` tracks expected
-  outside-window ticks).
-- Logs are written to the console and to `logs/cfmdc_YYYY-MM-DD.log` (daily
-  files, rotated at 06:00 so a night session stays in one file, 30 days kept).
-
-## Storage Behavior
-
-- CSV: one file per instrument, named `{InstrumentID}_{TradingDay}.csv`
-- Parquet: single timestamped file per run in `ParquetPath`
-- 43 columns: preserves the exact original 43 CTP market data fields (ending
-  with `ActionDay`)
-- Invalid CTP prices (`DBL_MAX`, `-DBL_MAX`, `NaN`, `±Inf`) are written as empty
-  fields in CSV and `NULL` in Parquet, while genuine `0.0` (and valid negative
-  spread prices) are preserved; `Turnover` retains full decimal precision in CSV
-- TradingDay is taken from Trader SPI and applied to all stored ticks
-- UpdateTime filtering, safety validation, and ActionDay correction happen in
-  the async worker over compact `MarketTick` records
-- Parquet uses a dedicated writer queue/thread so compression does not block CSV
-  or ingestion processing (`ParquetWorkerThreadCore` defaults to `-2`/`"auto"`
-  when `WorkerThreadCore = "auto"`, otherwise `-1`)
-- Parquet uses zstd level 3, sorts each row group by `InstrumentID` (preserving
-  per-instrument order), and applies `BYTE_STREAM_SPLIT` on float64 columns;
-  `History.ParquetRowGroupSize` (default `200000`) controls the
-  throughput/tail-latency tradeoff
+- Run `cfmdc` under a process supervisor (`systemd` with `Restart=on-failure`, NSSM, Docker `restart: on-failure`).
+  Always stop `cfmdc` via `SIGTERM` / `SIGINT` (never `SIGKILL` / `kill -9`) so the Parquet file footer is written cleanly.
+- At startup, front retry walks `[[Front]]` strictly in primary-to-backup order. During a session, transient disconnects auto-reconnect in place; if the active MD front stays disconnected or fails re-login for `Application.DisconnectTimeout` seconds (default `60`), `cfmdc` flushes and seals the current Parquet file cleanly and exits non-zero so the supervisor immediately restarts and fails over to the next live `[[Front]]`.
+- Pipeline statistics (`stored`, `queue`, `dropped`, `filtered`, `invalid`, `write_failures`) are logged once per minute.
+- Logs are written to the console and to `logs/cfmdc_YYYY-MM-DD.log` (rotated at `06:00 UTC+8`, 30 days kept).
 
 ## Tests
 
@@ -200,16 +132,6 @@ cmake -S . -B build -G Ninja \
 
 cmake --build build
 ctest --test-dir build --output-on-failure
-```
-
-Useful test commands:
-
-```bash
-# Run only config-related tests
-ctest --test-dir build -R config --output-on-failure
-
-# Run the Catch2 binary directly
-./build/bin/cfmdc_tests
 ```
 
 ## Documentation

@@ -2,12 +2,10 @@
 
 #include <cstddef>
 #include <filesystem>
-#include <optional>
 #include <string>
 #include <vector>
 
 #include "cfmdc/types/FrontServer.h"
-#include "cfmdc/types/StorageMode.h"
 
 namespace cfmdc
 {
@@ -27,6 +25,14 @@ class Config
     /// @throws ConfigException if file cannot be loaded or validation fails
     explicit Config(const std::string &config_file);
 
+    /// @brief Destructor - scrubs stored credentials from memory
+    ~Config();
+
+    Config(const Config &) = delete;
+    Config &operator=(const Config &) = delete;
+    Config(Config &&) noexcept = default;
+    Config &operator=(Config &&) noexcept = default;
+
     // Getters
 
     /// @brief Get all configured front servers
@@ -36,6 +42,9 @@ class Config
         return front_servers_;
     }
 
+    /// @brief Scrub credentials in Config once SPIs have consumed what they need
+    void clear_secrets() noexcept;
+
     /// @brief Get the application-wide instrument subscription list
     /// @details Reads Application.SubList. Front.SubList is accepted as a
     ///          deprecated fallback for backward compatibility.
@@ -44,11 +53,6 @@ class Config
     {
         return subscription_list_;
     }
-
-    /// @brief Get CSV storage path with trading day placeholders resolved
-    /// @param trading_day Trading day in YYYYMMDD format
-    /// @return Path to CSV data directory
-    std::filesystem::path csv_path(const std::string &trading_day) const;
 
     /// @brief Get Parquet storage path with trading day placeholders resolved
     /// @param trading_day Trading day in YYYYMMDD format
@@ -69,18 +73,18 @@ class Config
         return init_timeout_;
     }
 
+    /// @brief Get mid-session MD disconnect timeout in seconds (0 = disabled)
+    /// @return Timeout value in [0, 3600] (default: 60 seconds)
+    int disconnect_timeout() const noexcept
+    {
+        return disconnect_timeout_;
+    }
+
     /// @brief Get CPU core for worker thread affinity (-1 for none, -2 for auto)
     /// @return CPU core index, -1, or -2 (default: -1)
     int worker_thread_core() const noexcept
     {
         return worker_thread_core_;
-    }
-
-    /// @brief Get CPU core for Parquet compression/writer thread affinity (-1 for none, -2 for auto)
-    /// @return CPU core index, -1, or -2 (default: -2 if WorkerThreadCore is "auto", else -1)
-    int parquet_worker_thread_core() const noexcept
-    {
-        return parquet_worker_thread_core_;
     }
 
     /// @brief Whether option contracts are included when subscribing to full market
@@ -90,11 +94,11 @@ class Config
         return include_options_;
     }
 
-    /// @brief Get storage mode
-    /// @return Storage mode (CSV, Parquet, or Hybrid)
-    StorageMode storage_mode() const noexcept
+    /// @brief Whether ticks outside the session's UpdateTime window are filtered out
+    /// @return true if UpdateTime window filtering is active (default: true)
+    bool filter_update_time() const noexcept
     {
-        return storage_mode_;
+        return filter_update_time_;
     }
 
     /// @brief Get Parquet row-group size
@@ -109,14 +113,13 @@ class Config
 
     std::vector<FrontServer> front_servers_;
     std::string subscription_list_{"null"};
-    std::optional<std::string> csv_path_template_;
-    std::optional<std::string> parquet_path_template_;
+    std::string parquet_path_template_;
     std::filesystem::path flow_path_{"./flow"};
     int init_timeout_{60};
+    int disconnect_timeout_{60};
     int worker_thread_core_{-1};
-    int parquet_worker_thread_core_{-1};
     bool include_options_{false};
-    StorageMode storage_mode_{StorageMode::CSV};
+    bool filter_update_time_{true};
     size_t parquet_row_group_size_{200000};
 };
 

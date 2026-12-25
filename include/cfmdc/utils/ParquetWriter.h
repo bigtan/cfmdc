@@ -1,27 +1,25 @@
 #pragma once
 
-#ifdef CFMDC_ENABLE_PARQUET
-
+#include <cstddef>
 #include <filesystem>
 #include <memory>
 #include <string>
 
-#include "IMarketDataWriter.h"
+#include "cfmdc/types/MarketTick.h"
 
 namespace cfmdc
 {
 
 /// @brief High-performance Parquet writer for market data
 /// @details Uses Apache Arrow/Parquet for columnar storage with compression
-/// @thread_safety Not thread-safe. Should be used from single thread or with
-/// external synchronization
+/// @thread_safety Not thread-safe. Should be used from single thread or with external synchronization.
 class ParquetMarketDataWriter
 {
   public:
     /// @brief Configuration for Parquet writer
     struct Config
     {
-        std::string compression; ///< Compression: snappy, gzip, zstd, lz4
+        std::string compression; ///< Compression: snappy, gzip, zstd, lz4, none
         int compression_level;   ///< Compression level (-1 = default)
         size_t row_group_size;   ///< Rows per row group
         bool use_dictionary;     ///< Use dictionary encoding for strings
@@ -29,18 +27,17 @@ class ParquetMarketDataWriter
 
         /// @brief Constructor with default values
         Config()
-            : compression("snappy"), compression_level(-1), row_group_size(200000), use_dictionary(true),
-              writer_version(2)
+            : compression("zstd"), compression_level(3), row_group_size(200000), use_dictionary(true), writer_version(2)
         {
         }
     };
 
-    /// @brief Create Parquet writer for a specific instrument
+    /// @brief Create Parquet writer for a target output file
     /// @param file_path Output file path
     /// @param config Writer configuration
     explicit ParquetMarketDataWriter(const std::filesystem::path &file_path, const Config &config = Config{});
 
-    /// @brief Destructor - flushes remaining data
+    /// @brief Destructor - flushes remaining data and closes file
     ~ParquetMarketDataWriter();
 
     // Non-copyable, movable
@@ -54,14 +51,15 @@ class ParquetMarketDataWriter
     /// @return true if successful, false otherwise
     bool write(const MarketTick &tick);
 
-    /// @brief Flush buffered data to file
-    void flush();
+    /// @brief Flush buffered data to file as a row group
+    /// @return true if buffered rows were flushed successfully
+    bool flush();
 
-    /// @brief Flush and close the Parquet file
+    /// @brief Flush and close the Parquet file (writes footer metadata)
     bool close();
 
     /// @brief Get number of records written
-    size_t record_count() const
+    size_t record_count() const noexcept
     {
         return record_count_;
     }
@@ -82,19 +80,19 @@ class ParquetMarketDataWriter
     bool closed_{false};
 };
 
-/// @brief Batch writer for multiple instruments
-/// @details Writes all instruments to a single Parquet file
-class ParquetBatchWriter : public IMarketDataWriter
+/// @brief Session Parquet writer for market data
+/// @details Writes all instruments for a session to a timestamped Parquet file
+class ParquetBatchWriter
 {
   public:
-    /// @brief Create batch writer
+    /// @brief Create session Parquet writer
     /// @param base_path Base directory for Parquet files
     /// @param trading_day Trading day string (YYYYMMDD)
     /// @param config Writer configuration
     explicit ParquetBatchWriter(const std::filesystem::path &base_path, const std::string &trading_day,
                                 const ParquetMarketDataWriter::Config &config = ParquetMarketDataWriter::Config{});
 
-    ~ParquetBatchWriter() override;
+    ~ParquetBatchWriter();
 
     // Non-copyable, movable
     ParquetBatchWriter(const ParquetBatchWriter &) = delete;
@@ -105,29 +103,33 @@ class ParquetBatchWriter : public IMarketDataWriter
     /// @brief Write market data (all instruments to single file)
     /// @param tick Market tick data to write
     /// @return true if successful, false otherwise
-    bool write(const MarketTick &tick) override;
+    bool write(const MarketTick &tick);
 
     /// @brief Flush writer
     /// @return true if buffered rows were flushed successfully
-    bool flush() override;
+    bool flush();
 
     /// @brief Close writer
     bool close_all();
 
     /// @brief Get total records written
-    size_t total_record_count() const;
+    size_t total_record_count() const noexcept;
 
-    /// @brief Get number of active writers (always 1)
-    size_t writer_count() const;
+    /// @brief Get number of active writers (1 while open, 0 after close)
+    size_t writer_count() const noexcept;
+
+    /// @brief Get path to the active Parquet file
+    const std::filesystem::path &file_path() const noexcept
+    {
+        return current_file_path_;
+    }
 
   private:
-    std::filesystem::path base_path_; ///< Base directory for all data
-    std::string trading_day_;         ///< Trading day string
+    std::filesystem::path base_path_;
+    std::string trading_day_;
     ParquetMarketDataWriter::Config config_;
     std::unique_ptr<ParquetMarketDataWriter> writer_;
-    std::filesystem::path current_file_path_; ///< Path to current timestamped file
+    std::filesystem::path current_file_path_;
 };
 
 } // namespace cfmdc
-
-#endif // CFMDC_ENABLE_PARQUET

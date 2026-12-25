@@ -4,20 +4,11 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <csignal>
-#include <cstring>
 #include <filesystem>
 #include <format>
-#include <sstream>
 #include <stdexcept>
 #include <thread>
-
-#ifdef _WIN32
-#include <io.h>
-#else
-#include <sys/resource.h>
-#endif
 
 #include "cfmdc/utils/Helpers.h"
 #include "cfmdc/utils/TimeUtils.h"
@@ -50,6 +41,8 @@ Application::Application(std::string_view config_file)
 
 void Application::run()
 {
+    g_shutdown_requested.store(false, std::memory_order_release);
+
     // Install signal handlers for graceful shutdown
     std::signal(SIGINT, signal_handler);  // Ctrl+C
     std::signal(SIGTERM, signal_handler); // Termination request
@@ -63,16 +56,9 @@ void Application::run()
     // before TD/MD connection retries so session windows stay accurate across slow startups.
     const auto session_dates = time_utils::compute_china_session_dates(std::chrono::system_clock::now());
 
-    // Only set file limits for CSV mode (which may open many files simultaneously)
-    const auto storage_mode = config_->storage_mode();
-    if (storage_mode == StorageMode::CSV || storage_mode == StorageMode::HYBRID)
-    {
-        setup_file_limits();
-    }
-
     ensure_flow_directory();
 
-    // Initialize trader SPI with retry across all front servers
+    // Initialize trader SPI with strict sequential retry across front servers
     if (!init_trader_with_retry())
     {
         trader_spi_.reset();
@@ -85,8 +71,12 @@ void Application::run()
 
     // Parse subscription list, issue one full-market query, resolve locally,
     // and immediately release the TD session before initializing MdSpi.
-    std::vector<std::string> requested_instruments;
-    parse_subscription_list(requested_instruments);
+    const std::vector<std::string> requested_instruments = parse_subscription_list_string(config_->subscription_list());
+    if (!requested_instruments.empty())
+    {
+        spdlog::info("Parsed {} instruments from subscription list", requested_instruments.size());
+    }
+
     const bool query_ok = query_instruments(requested_instruments);
     trader_spi_.reset();
     if (!query_ok)
@@ -94,7 +84,7 @@ void Application::run()
         return;
     }
 
-    // Initialize market data SPI with retry across all front servers
+    // Initialize market data SPI with strict sequential retry across front servers
     if (!init_md_with_retry())
     {
         md_spi_.reset();
@@ -105,9 +95,13 @@ void Application::run()
         throw std::runtime_error("All market data front servers failed");
     }
 
+    // MdSpi now owns its isolated session credentials (with AuthCode scrubbed);
+    // scrub all remaining credentials from Config so they do not linger in heap memory.
+    config_->clear_secrets();
+
     // Configure MdSpi with authoritative TradingDay from TraderSpi and startup session dates
-    md_spi_->set_trading_day_and_action_days(trading_day_, session_dates.base_action_day,
-                                             session_dates.next_action_day, session_dates.startup_time_hms);
+    md_spi_->set_trading_day_and_action_days(trading_day_, session_dates.base_action_day, session_dates.next_action_day,
+                                             session_dates.startup_time_hms);
 
     // Subscribe to market data
     if (!subscribe_market_data())
@@ -120,7 +114,7 @@ void Application::run()
     spdlog::info("Market data subscription successful, starting to receive data...");
     spdlog::info("Press Ctrl+C to stop the application");
 
-    // Main event loop with graceful shutdown support
+    // Main event loop with graceful shutdown and mid-session disconnect failover support
     constexpr auto kHealthCheckInterval = std::chrono::milliseconds(100);
     constexpr auto kStatsInterval = std::chrono::minutes(1);
     auto next_stats = std::chrono::steady_clock::now() + kStatsInterval;
@@ -130,9 +124,18 @@ void Application::run()
         md_spi_->check_pipeline_health();
         if (md_spi_->has_fatal_pipeline_error())
         {
-            (void)md_spi_->shutdown();
+            const bool timed_out = md_spi_->has_disconnect_timeout();
+            const bool storage_closed_cleanly = md_spi_->shutdown();
             md_spi_.reset();
-            throw std::runtime_error("Market data storage pipeline failed");
+            if (timed_out)
+            {
+                throw std::runtime_error(storage_closed_cleanly
+                                             ? "Market data session exceeded DisconnectTimeout (Parquet closed cleanly "
+                                               "for supervisor failover)"
+                                             : "Market data session exceeded DisconnectTimeout and storage failed "
+                                               "during close");
+            }
+            throw std::runtime_error("Market data storage or re-subscription pipeline failed");
         }
 
         const auto now = std::chrono::steady_clock::now();
@@ -143,65 +146,18 @@ void Application::run()
         }
     }
 
-    spdlog::info("Shutdown signal received, cleaning up SPIs and file managers...");
+    spdlog::info("Shutdown signal received, flushing Parquet storage and releasing SPIs...");
 
-    // Explicitly reset in reverse order of initialization
     const bool storage_shutdown_succeeded = md_spi_->shutdown();
     md_spi_.reset();
     trader_spi_.reset();
 
     if (!storage_shutdown_succeeded)
     {
-        throw std::runtime_error("Market data storage failed during shutdown");
+        throw std::runtime_error("Market data Parquet storage failed during shutdown");
     }
 
     spdlog::info("Cleanup completed, exiting application.");
-}
-
-void Application::setup_file_limits()
-{
-#ifdef _WIN32
-    if (_setmaxstdio(FILE_HANDLE_LIMIT) == -1)
-    {
-        spdlog::warn("Failed to set file handle limit to {} on Windows", FILE_HANDLE_LIMIT);
-    }
-    else
-    {
-        spdlog::info("Set file handle limit to {} on Windows", FILE_HANDLE_LIMIT);
-    }
-#else
-    struct rlimit rl{};
-    if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
-    {
-        spdlog::warn("Failed to query file descriptor limit (RLIMIT_NOFILE) on Linux: {}", std::strerror(errno));
-        return;
-    }
-
-    const rlim_t target = static_cast<rlim_t>(FILE_HANDLE_LIMIT);
-    if (rl.rlim_cur >= target)
-    {
-        spdlog::info("File descriptor limit ({}) already meets target ({}) on Linux", rl.rlim_cur, target);
-        return;
-    }
-
-    const rlim_t desired_cur = (std::min)(target, rl.rlim_max);
-    if (desired_cur <= rl.rlim_cur)
-    {
-        spdlog::warn("File descriptor soft limit ({}) is capped by hard limit ({}) below target ({})", rl.rlim_cur,
-                     rl.rlim_max, target);
-        return;
-    }
-
-    rl.rlim_cur = desired_cur;
-    if (setrlimit(RLIMIT_NOFILE, &rl) != 0)
-    {
-        spdlog::warn("Failed to raise file descriptor limit to {} on Linux: {}", desired_cur, std::strerror(errno));
-    }
-    else
-    {
-        spdlog::info("Raised file descriptor soft limit to {} (hard limit: {}) on Linux", desired_cur, rl.rlim_max);
-    }
-#endif
 }
 
 void Application::ensure_flow_directory()
@@ -215,32 +171,18 @@ void Application::ensure_flow_directory()
             std::filesystem::create_directories(dir, ec);
             if (ec)
             {
-                throw std::runtime_error("Failed to create flow directory '" + dir.string() + "': " + ec.message());
+                throw std::runtime_error("Failed to create flow directory '" + path_to_utf8_string(dir) +
+                                         "': " + ec.message());
             }
-            spdlog::info("Created flow directory: {}", dir.string());
+#ifndef _WIN32
+            std::filesystem::permissions(dir, std::filesystem::perms::owner_all, ec);
+#endif
+            spdlog::info("Created flow directory: {}", path_to_utf8_string(dir));
         }
         else if (!std::filesystem::is_directory(dir))
         {
-            throw std::runtime_error("Flow path exists but is not a directory: " + dir.string());
+            throw std::runtime_error("Flow path exists but is not a directory: " + path_to_utf8_string(dir));
         }
-    }
-}
-
-void Application::parse_subscription_list(std::vector<std::string> &instruments)
-{
-    const std::string &sub_list = config_->subscription_list();
-    if (sub_list != "null" && !sub_list.empty())
-    {
-        std::stringstream ss(sub_list);
-        std::string token;
-        while (std::getline(ss, token, '|'))
-        {
-            if (!token.empty())
-            {
-                instruments.push_back(token);
-            }
-        }
-        spdlog::info("Parsed {} instruments from subscription list", instruments.size());
     }
 }
 
@@ -309,7 +251,8 @@ bool Application::query_instruments(const std::vector<std::string> &requested)
     trading_day_ = trader_spi_->get_trading_day();
     if (!is_valid_trading_day(trading_day_))
     {
-        throw std::runtime_error(std::format("Invalid trading day received from trader front: '{}'", trading_day_));
+        throw std::runtime_error(
+            std::format("Invalid trading day received from trader front: '{}'", sanitize_for_log(trading_day_)));
     }
 
     subscribed_instruments_ = trader_spi_->resolve_subscription_instruments(requested, config_->include_options());
@@ -330,12 +273,12 @@ bool Application::subscribe_market_data()
         throw std::runtime_error("No instrument IDs available for market data subscription");
     }
 
-    // Convert to char* array for CTP API
+    // Use mutable char* pointers into subscribed_instruments_ without const_cast
     std::vector<char *> c_strings;
     c_strings.reserve(subscribed_instruments_.size());
-    for (const auto &id : subscribed_instruments_)
+    for (auto &id : subscribed_instruments_)
     {
-        c_strings.push_back(const_cast<char *>(id.c_str()));
+        c_strings.push_back(id.data());
     }
 
     const auto timeout = std::chrono::seconds(config_->init_timeout());
@@ -470,11 +413,9 @@ bool Application::init_trader_with_retry()
 
         try
         {
-            // Create new trader SPI with current server
             trader_spi_ = std::make_unique<TraderSpi>(server, td_flow_dir);
             trader_spi_->init();
 
-            // Wait for initialization
             auto status = wait_for_initialization(
                 [this](std::chrono::milliseconds timeout) { return trader_spi_->wait_for_initialization(timeout); },
                 std::format("trader initialization (server {})", i + 1));
@@ -484,15 +425,13 @@ bool Application::init_trader_with_retry()
                 spdlog::info("Trader initialized successfully with server {}: {}", i + 1, server.td_url());
                 return true;
             }
-            else if (status == WaitStatus::Interrupted)
+            if (status == WaitStatus::Interrupted)
             {
                 return false;
             }
 
-            // Timeout or explicit failure - try next server
-            spdlog::warn("Trader initialization failed with server {}: {}, trying next "
-                         "server...",
-                         i + 1, server.td_url());
+            spdlog::warn("Trader initialization failed with server {}: {}, trying next server...", i + 1,
+                         server.td_url());
             trader_spi_.reset();
         }
         catch (const std::exception &e)
@@ -524,12 +463,9 @@ bool Application::init_md_with_retry()
 
         try
         {
-            // Create new MD SPI with current server
-            // Paths will be resolved in MdSpi after trading day is received
             md_spi_ = std::make_unique<MdSpi>(server, *config_, md_flow_dir);
             md_spi_->init();
 
-            // Wait for initialization
             auto status = wait_for_initialization(
                 [this](std::chrono::milliseconds timeout) { return md_spi_->wait_for_initialization(timeout); },
                 std::format("market data initialization (server {})", i + 1));
@@ -539,15 +475,13 @@ bool Application::init_md_with_retry()
                 spdlog::info("Market data initialized successfully with server {}: {}", i + 1, server.md_url());
                 return true;
             }
-            else if (status == WaitStatus::Interrupted)
+            if (status == WaitStatus::Interrupted)
             {
                 return false;
             }
 
-            // Timeout or explicit failure - try next server
-            spdlog::warn("Market data initialization failed with server {}: {}, trying next "
-                         "server...",
-                         i + 1, server.md_url());
+            spdlog::warn("Market data initialization failed with server {}: {}, trying next server...", i + 1,
+                         server.md_url());
             md_spi_.reset();
         }
         catch (const std::exception &e)

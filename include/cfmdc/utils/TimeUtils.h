@@ -29,17 +29,6 @@ inline std::tm to_china_tm(std::chrono::system_clock::time_point tp) noexcept
     return tm;
 }
 
-inline std::tm to_local_tm(std::time_t t)
-{
-    std::tm tm{};
-#ifdef _WIN32
-    localtime_s(&tm, &t);
-#else
-    localtime_r(&t, &tm);
-#endif
-    return tm;
-}
-
 inline std::string format_yyyymmdd(const std::tm &tm)
 {
     return std::format("{:04}{:02}{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);

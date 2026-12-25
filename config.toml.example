@@ -1,8 +1,8 @@
 # CTP Market Data Configuration (TOML)
 
 # Front server configuration
-# Support single server table or multiple server tables (array of tables)
-# When using multiple servers, the application will try them in order if connection fails
+# Support single server table ([Front]) or multiple server tables ([[Front]]).
+# Servers are tried in strict configured order (primary -> backup) at startup.
 #
 # Environment variable credential overrides (precedence: non-empty env > TOML):
 #   CFMDC_BROKER_ID -> Front.BrokerID
@@ -14,18 +14,6 @@
 # the corresponding field in [Front] / [[Front]], and that TOML field may be omitted or "".
 # When an environment variable is unset or blank, loading falls back to the TOML value.
 
-# Example 1: Single server (backward compatible)
-# [Front]
-# MD_Url = "tcp://180.168.146.187:10131"
-# TD_Url = "tcp://180.168.146.187:10130"
-# BrokerID = "9999"
-# UserID = "your_user_id"
-# Password = "your_password"
-# UserProductInfo = "your_product_info"
-# AuthCode = "your_auth_code"
-# AppID = "your_app_id"
-
-# Example 2: Multiple servers (recommended for production)
 [[Front]]
 MD_Url = "tcp://180.168.146.187:10131" # Primary market data front
 TD_Url = "tcp://180.168.146.187:10130" # Primary trading front
@@ -47,41 +35,25 @@ AuthCode = "your_auth_code"
 AppID = "your_app_id"
 
 [History]
-StorageMode = "Parquet" # Storage format: CSV, Parquet, or Hybrid
-
-# Storage paths for different formats (enabled based on StorageMode)
-# Placeholders supported:
+# Parquet storage directory. Placeholders supported:
 #   {tradingday} - Trading day in YYYYMMDD format
 #   {year}       - Year in YYYY format
 #   {month}      - Month in MM format
 #   {day}        - Day in DD format
-CSVPath = "./data/csv/{tradingday}" # Used when StorageMode is CSV or Hybrid
-ParquetPath = "./data/parquet/{tradingday}" # Used when StorageMode is Parquet or Hybrid
+ParquetPath = "./data/parquet/{tradingday}"
 ParquetRowGroupSize = 200000 # Lower values reduce flush tail latency; valid range: 1-1000000
 
-# Examples of path patterns:
-# - "./data/csv/{tradingday}"           -> ./data/csv/20231011
-# - "./data/{year}/{month}/csv"         -> ./data/2023/10/csv
-# - "./data/{year}/csv/{tradingday}"    -> ./data/2023/csv/20231011
-
 [Application]
-InitTimeout = 60 # Initialization timeout in seconds (default: 60)
+InitTimeout = 60 # Startup initialization timeout per front in seconds (valid range: 1-3600, default: 60)
+DisconnectTimeout = 60 # Mid-session MD disconnect timeout in seconds (0 = disable, 1-3600 = flush Parquet & exit for supervisor failover; default: 60)
 FlowPath = "./flow" # CTP API flow base directory; split internally into <FlowPath>/td and <FlowPath>/md
-SubList = "null" # Global instrument list: "null" = all queried contracts, or "rb2505|IC2501" (filtered locally from ReqQryInstrument(""))
+SubList = "null" # Global instrument list: "null" = all queried contracts, or "rb2505|IC2501"
 IncludeOptions = false # Include option contracts when filtering queried instruments (default: false = futures only)
+FilterUpdateTime = true # Filter ticks by session UpdateTime window (default: true; set false for 7x24 test replay)
 
-# Worker thread CPU affinity (Thread Pinning)
+# Parquet worker thread CPU affinity (Thread Pinning)
 # Options:
 #   -1      : Disable affinity (let OS decide)
 #   "auto"  : Automatically select an available non-zero core (cpuset-aware; avoids core 0)
 #   0, 1... : Manually specify a core index
-#
-# Recommendations:
-#   - For VPS: Use "auto" to avoid core 0 which usually handles network interrupts.
-#   - For Physical Machines: Pin to a dedicated isolated core for lowest latency.
-WorkerThreadCore = "auto" # Async ingestion/CSV worker thread (default: -1)
-
-# Dedicated Parquet compression/writer thread CPU affinity
-# Options: -1, "auto", or a core index.
-# Default: "auto" (-2) when WorkerThreadCore = "auto" (selects a distinct non-zero core), otherwise -1.
-ParquetWorkerThreadCore = "auto"
+WorkerThreadCore = "auto"

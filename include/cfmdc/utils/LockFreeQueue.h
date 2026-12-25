@@ -25,10 +25,10 @@ template <typename T, size_t Size> class LockFreeQueue
   public:
     LockFreeQueue() = default;
 
-    /// @brief Try to enqueue an item (producer side)
-    /// @param item Item to enqueue
+    /// @brief Populate a slot directly in-place without intermediate copy (producer side)
+    /// @param populate Callable `void(T&)` writing directly into the ring buffer slot
     /// @return true if successfully enqueued, false if queue is full
-    bool try_enqueue(const T &item) noexcept(std::is_nothrow_copy_assignable_v<T>)
+    template <typename Fn> bool try_emplace(Fn &&populate) noexcept(std::is_nothrow_invocable_v<Fn, T &>)
     {
         const size_t current_tail = tail_.load(std::memory_order_relaxed);
         if (current_tail - head_cache_ >= Size)
@@ -41,9 +41,17 @@ template <typename T, size_t Size> class LockFreeQueue
             }
         }
 
-        buffer_[current_tail & (Size - 1)] = item;
+        std::forward<Fn>(populate)(buffer_[current_tail & (Size - 1)]);
         tail_.store(current_tail + 1, std::memory_order_release);
         return true;
+    }
+
+    /// @brief Try to enqueue an item (producer side)
+    /// @param item Item to enqueue
+    /// @return true if successfully enqueued, false if queue is full
+    bool try_enqueue(const T &item) noexcept(std::is_nothrow_copy_assignable_v<T>)
+    {
+        return try_emplace([&item](T &slot) noexcept(std::is_nothrow_copy_assignable_v<T>) { slot = item; });
     }
 
     /// @brief Try to enqueue an item using move semantics (producer side)
@@ -51,20 +59,7 @@ template <typename T, size_t Size> class LockFreeQueue
     /// @return true if successfully enqueued, false if queue is full
     bool try_enqueue(T &&item) noexcept(std::is_nothrow_move_assignable_v<T>)
     {
-        const size_t current_tail = tail_.load(std::memory_order_relaxed);
-        if (current_tail - head_cache_ >= Size)
-        {
-            head_cache_ = head_.load(std::memory_order_acquire);
-            if (current_tail - head_cache_ >= Size)
-            {
-                overflow_count_.fetch_add(1, std::memory_order_relaxed);
-                return false; // Queue is full
-            }
-        }
-
-        buffer_[current_tail & (Size - 1)] = std::move(item);
-        tail_.store(current_tail + 1, std::memory_order_release);
-        return true;
+        return try_emplace([&item](T &slot) noexcept(std::is_nothrow_move_assignable_v<T>) { slot = std::move(item); });
     }
 
     /// @brief Get total number of overflow events

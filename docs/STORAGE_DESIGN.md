@@ -2,137 +2,45 @@
 
 ## 1. 设计目标
 
-- 行情回调线程不阻塞
-- 数据可落盘、可追溯
-- CSV 与 Parquet 模式可切换
-- 多实例运行时不会覆盖已有文件
+- 行情回调热路径无锁、零中间拷贝、不阻塞 CTP 网络线程
+- 纯 Parquet 列式高压缩存储，单会话单文件句柄，轻松支撑全市场期货 + 期权（2 万+ 合约）
+- 多实例或进程重启不会覆盖已有文件，优雅停机/断线容灾退出保证 Parquet Footer 完整封口
 
-## 2. 存储模式
+## 2. 文件布局与路径占位符
 
-### 2.1 CSV
-
-- 每个合约一个文件
-- 文件名：`{InstrumentID}_{TradingDay}.csv`
-- 文件路径：`History.CSVPath` 指定目录
-
-示例：
-
-```
-./data/csv/20250110/
-  IF2501_20250110.csv
-  IC2501_20250110.csv
-```
-
-### 2.2 Parquet
-
-- 每次运行生成一个文件
-- 文件名：`YYYYMMDD_HHMMSS_mmm.parquet`
-- 文件路径：`History.ParquetPath` 指定目录
+- 每次会话在 `History.ParquetPath` 目录下生成唯一时间戳文件（固定 `UTC+8`）：`YYYYMMDD_HHMMSS_mmm.parquet`
+- `ParquetPath` 支持占位符：`{tradingday}`、`{year}`、`{month}`、`{day}`
 
 示例：
 
 ```
 ./data/parquet/20250110/
-  20250110_093015_123.parquet
-  20250110_210030_789.parquet
+  20250110_085012_123.parquet
+  20250110_205005_456.parquet
 ```
 
-### 2.3 Hybrid
-
-同时写入 CSV 与 Parquet。
-
-## 3. 路径占位符
-
-`CSVPath` / `ParquetPath` 支持占位符：
-
-- `{tradingday}`
-- `{year}`
-- `{month}`
-- `{day}`
-
-示例：
-
-```toml
-[History]
-CSVPath = "./data/{year}/{month}/csv/{tradingday}"
-ParquetPath = "./data/{year}/{month}/parquet/{tradingday}"
-```
-
-## 4. 异步写入管线
+## 3. 异步写入管线
 
 ```
 OnRtnDepthMarketData
-  -> 构造紧凑 MarketTick
-  -> LockFreeQueue<MarketTick> (SPSC)
-  -> AsyncFileManager 处理线程 (安全校验 / UpdateTime 过滤 / 日期修正)
-       -> CsvWriter
-       -> ParquetQueue (SPSC) -> Parquet 写线程
+  -> LockFreeQueue<MarketTick, 65536>::try_emplace (直接在队列槽位原地填充)
+  -> AsyncFileManager::worker_loop (cfmdc-parquet 线程)
+       -> InstrumentID (81B) & ExchangeID 安全校验 [invalid]
+       -> UpdateTime 窗口过滤 [filtered]
+       -> TradingDay / ActionDay 修正
+       -> ParquetBatchWriter Row Group 缓冲与列式压缩落盘
 ```
 
-特性：
+关键性能设计：
 
-- `MarketTick` 为紧凑、可平凡复制的行情快照结构体，减少队列内存占用与拷贝开销
-- 行情队列与 Parquet 队列均提供 16384 条可用槽位，`overflow_count_` 独立缓存行对齐以避免伪共享
-- CSV/Hybrid 模式下将进程文件句柄上限 `FILE_HANDLE_LIMIT` 设为 `8192`
-- 队列满时直接丢弃并限频告警
-- 线程支持 cpuset 感知的绑核（`WorkerThreadCore` / `ParquetWorkerThreadCore`）与自适应退避，降低 CPU 空转
-- 统计指标（每分钟记录一次）：`stored`、`csv`、`parquet`、`ingress_queue`、`parquet_queue`、`filtered`（窗口外被过滤）、`invalid`（字段或合约 ID 非法）、`dropped`（队列满丢弃）、`write_failures`、`csv_flushes`
+- **零中间拷贝入队**：`try_emplace` 直接向 128 字节缓存行对齐的 SPSC 环形槽位填充 `MarketTick`，省去栈临时对象到队列的二次拷贝。
+- **65,536 槽位大容量缓冲**：队列可缓冲 65,536 条快照（约 24 MiB），从容吸收单次 Row Group 压缩与云盘 I/O 抖动期间的全市场突发流量。
+- **零分配索引排列稳定排序（Index-Permutation Sort）**：Row Group 刷盘时不搬移 384 字节的 `MarketTick` 数组，而是单次线性扫描构建 24 字节 `(string_view, index)` 索引键并累加精确字符串字节长度，通过 `std::sort`（利用原始下标平局决胜保证同合约严格到达顺序）实现零 72 MB 归并内存分配的高速排序。
+- **预留容量 + `UnsafeAppend`**：所有 `float64` / `int32` 列与变长 `utf8` 字符串列均按精确长度一次性预留 Arrow Builder 容量，数值列使用 `UnsafeAppend` / `UnsafeAppendNull` 消除数百万次边界与状态分支。
+- **编码与压缩**：Parquet 2.6，压缩算法 `ZSTD`（level 3），`float64` 价格/金额/持仓列禁用字典编码并开启 `BYTE_STREAM_SPLIT`，字符串列启用字典编码。
 
-## 5. TradingDay / ActionDay 与过滤策略
+## 4. 43 列 Schema 与数据清洗
 
-### 5.1 时区无关计算
-
-启动窗口判定与 `base_action_day` / `next_action_day` 均基于固定 `UTC+8`（`Asia/Shanghai`，无夏令时）的纯 C++ `<chrono>` 整数历法逻辑计算，不依赖系统本地时区或 `TZ` 环境变量，在默认 UTC 的 Docker 容器内也可正确工作。
-
-### 5.2 TradingDay 修正
-
-TradingDay 来自 TraderSpi 的登录结果。写盘前会覆盖行情原始 TradingDay。
-
-### 5.3 ActionDay 规则
-
-在写盘前进行修正：
-
-- `UpdateTime <= 07:00:00` -> 使用 `next_action_day`
-- 否则使用 `base_action_day`
-
-`base_action_day` / `next_action_day` 由固定 `UTC+8` 启动时间计算。
-
-### 5.4 UpdateTime 过滤窗口
-
-根据固定 `UTC+8` 启动时间决定保留区间（被过滤的数据计入 `filtered`）：
-
-| 启动窗口 (`UTC+8`) | 保留 UpdateTime |
-| --- | --- |
-| `< 07:00` | `00:00:00 - 07:00:00` |
-| `07:00 - 17:00` | `08:55:00 - 15:30:00` |
-| `> 17:00` | `20:55:00 - 23:59:59` 和 `00:00:00 - 03:00:00` |
-
-## 6. 数据列、清洗与类型精度
-
-### 6.1 43 列输出结构
-
-CSV 与 Parquet 均输出完整的 **43** 个原始 CTP 行情字段（从 `TradingDay`、`InstrumentID`、`ExchangeID`、`LastPrice` 到 `AveragePrice`、`ActionDay` 结束）。
-
-### 6.2 无效价格与精度处理
-
-- **无效 CTP 价格**：通过 `is_valid_ctp_price` 识别 `DBL_MAX`、`-DBL_MAX`、`NaN` 和 `±Inf` 等无效值；在 CSV 中写出空字段（`""`），在 Parquet 中写入 `NULL`
-- **保留真实 `0.0` 与负价差**：合法的 `0.0` 以及合法负价差均原样保留，不与缺失值混淆
-- **`Turnover` 全精度**：CSV 中 `Turnover` 以完整浮点小数精度输出（不截断为整数），Parquet 中以 `float64` 存储
-
-## 7. Parquet 参数
-
-当前参数：
-
-- `compression`: `zstd`
-- `compression_level`: `3`
-- `row_group_size`: 由 `History.ParquetRowGroupSize` 配置，默认 `200000`
-- 行组内按 `InstrumentID` 做 `std::stable_sort`（严格保留同合约内到达顺序），并对 `float64` 列启用 `BYTE_STREAM_SPLIT` 编码
-
-Parquet 写入按 `row_group_size` 缓冲并写出 row group。
-
-Parquet 使用独立队列和线程，Row Group 构建与压缩不会阻塞主处理线程或 CSV writer。
-
-## 8. 构建兼容性
-
-若构建时关闭 `CFMDC_ENABLE_PARQUET`，仅允许 CSV 模式；配置为 Parquet/Hybrid 会在启动阶段明确失败，避免静默改变输出格式。
-
+- 完整保留 43 个原始 CTP 行情字段（从 `TradingDay`、`InstrumentID`、`ExchangeID` 到 `AveragePrice`、`ActionDay`）。
+- **无效哨兵价格转 `NULL`**：`DBL_MAX`、`-DBL_MAX`、`NaN`、`±Inf` 自动写入 Parquet `NULL`；真实的 `0.0`（含 `-0.0` 归一化为 `+0.0`）以及跨期套利合法负价差均无损保留。
+- **优雅封口要求**：Parquet 文件末尾的元数据 Footer 在关闭时写出；运维停机请始终发送 `SIGTERM` / `SIGINT`（切勿使用 `kill -9`）。

@@ -10,10 +10,10 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <vector>
 
 #include "cfmdc/config/Config.h"
 #include "cfmdc/core/InitializationTracker.h"
+#include "cfmdc/core/ReconnectTracker.h"
 #include "cfmdc/core/SubscriptionTracker.h"
 #include "cfmdc/types/FrontServer.h"
 #include "cfmdc/utils/ApiWrapper.h"
@@ -24,15 +24,15 @@ namespace cfmdc
 {
 
 /// @brief CTP Market Data SPI implementation
-/// @details Handles market data callbacks and async file writing
-/// @thread_safety Callbacks may be invoked from different threads.
-///                File writing is async and lock-free.
+/// @details Handles market data callbacks, reconnect/resubscription health, and async Parquet writing
+/// @thread_safety Callbacks may be invoked from CTP's internal network thread.
+///                Storage ingestion is async and lock-free.
 class MdSpi : public CThostFtdcMdSpi
 {
   public:
     /// @brief Constructor
     /// @param server Front server configuration
-    /// @param config Configuration object for path resolution
+    /// @param config Configuration object for path and timeout resolution
     /// @param flow_path Path to flow directory for CTP API
     explicit MdSpi(const FrontServer &server, const Config &config, const std::filesystem::path &flow_path);
 
@@ -48,7 +48,7 @@ class MdSpi : public CThostFtdcMdSpi
     /// @brief Initialize the API
     void init();
 
-    /// @brief Subscribe to market data
+    /// @brief Subscribe to market data (automatically chunked into CTP-safe batch sizes)
     /// @param instrument_ids Span of instrument IDs
     /// @return Request result (0 = success)
     int subscribe_market_data(std::span<char *> instrument_ids);
@@ -76,30 +76,37 @@ class MdSpi : public CThostFtdcMdSpi
     }
 
     /// @brief Set the trading day (from Trader API) and pre-calculated action days
-    /// @param trading_day The authorized trading day
+    /// @param trading_day The authoritative trading day
     /// @param base_action_day The startup physical date (YYYYMMDD)
     /// @param next_action_day The next physical date (YYYYMMDD)
-    /// @param startup_time_hms Local startup time HH:MM:SS (used for UpdateTime filtering)
+    /// @param startup_time_hms China Standard Time startup time HH:MM:SS (used for UpdateTime filtering)
     void set_trading_day_and_action_days(const std::string &trading_day, const std::string &base_action_day,
                                          const std::string &next_action_day, const std::string &startup_time_hms);
 
-    /// @brief Poll pipeline health from the main thread (drop warnings and non-blocking reconnect retries)
+    /// @brief Poll pipeline health from the main thread (drops, disconnect timeout, and resubscribe retries)
     void check_pipeline_health();
 
     /// @brief Log pipeline statistics (records stored, queue depth, drops)
     void log_statistics() const;
 
-    /// @brief Check whether asynchronous storage or reconnect re-subscription encountered a fatal error
+    /// @brief Check whether asynchronous storage, reconnect timeout, or re-subscription encountered a fatal error
     bool has_fatal_pipeline_error() const noexcept;
 
-    /// @brief Stop callbacks and flush storage
-    /// @return true if the storage pipeline completed without errors
+    /// @brief Check whether mid-session front disconnection exceeded DisconnectTimeout
+    bool has_disconnect_timeout() const noexcept
+    {
+        return reconnect_tracker_.has_timed_out();
+    }
+
+    /// @brief Stop callbacks and flush/close Parquet storage (writing file footer)
+    /// @return true if the storage pipeline flushed and closed without storage errors
     bool shutdown();
 
     // CTP API callbacks
     void OnFrontConnected() override;
     void OnFrontDisconnected(int nReason) override;
     void OnHeartBeatWarning(int nTimeLapse) override;
+    void OnRspError(CThostFtdcRspInfoField *pRspInfo, int nRequestID, bool bIsLast) override;
     void OnRspUserLogin(CThostFtdcRspUserLoginField *pRspUserLogin, CThostFtdcRspInfoField *pRspInfo, int nRequestID,
                         bool bIsLast) override;
     void OnRspSubMarketData(CThostFtdcSpecificInstrumentField *pSpecificInstrument, CThostFtdcRspInfoField *pRspInfo,
@@ -107,6 +114,7 @@ class MdSpi : public CThostFtdcMdSpi
     void OnRtnDepthMarketData(CThostFtdcDepthMarketDataField *pDepthMarketData) override;
 
   private:
+    int send_batched_subscribe(std::span<char *> instruments);
     int send_resubscribe_request(std::span<char *> instruments, size_t attempt);
     void resubscribe_market_data();
 
@@ -121,14 +129,16 @@ class MdSpi : public CThostFtdcMdSpi
     std::string action_day_base_;
     std::string action_day_next_;
     InitializationTracker initialization_tracker_;
+    ReconnectTracker reconnect_tracker_;
     SubscriptionTracker subscription_tracker_;
     std::atomic<bool> shutdown_started_{false};
-    std::atomic<bool> shutdown_succeeded_{true};
+    std::atomic<bool> storage_shutdown_succeeded_{true};
 
     // Main-thread health check state
     size_t last_reported_dropped_{0};
     std::optional<std::chrono::steady_clock::time_point> last_drop_warning_time_;
     bool resubscribe_failure_logged_{false};
+    bool disconnect_timeout_logged_{false};
 };
 
 } // namespace cfmdc

@@ -92,11 +92,10 @@ class SubscriptionTracker
     /// @param now Current steady_clock time point (injectable for deterministic tests)
     /// @return true if initial send returned 0 or no instruments were registered; false if send failed
     template <typename SubscribeFn>
-    bool begin_reconnect_resubscribe(
-        SubscribeFn &&subscribe_fn, size_t max_attempts = kDefaultResubscribeAttempts,
-        std::chrono::milliseconds retry_delay = kDefaultResubscribeDelay,
-        std::chrono::milliseconds response_timeout = kDefaultResubscribeResponseTimeout,
-        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now())
+    bool begin_reconnect_resubscribe(SubscribeFn &&subscribe_fn, size_t max_attempts = kDefaultResubscribeAttempts,
+                                     std::chrono::milliseconds retry_delay = kDefaultResubscribeDelay,
+                                     std::chrono::milliseconds response_timeout = kDefaultResubscribeResponseTimeout,
+                                     std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now())
     {
         std::vector<std::string> instruments_copy;
         std::vector<char *> c_strings;
@@ -165,9 +164,8 @@ class SubscriptionTracker
     /// @param now Current steady_clock time point (injectable for deterministic tests)
     /// @return Current ResubscribeState after polling
     template <typename SubscribeFn>
-    ResubscribeState poll_resubscribe(
-        SubscribeFn &&subscribe_fn, bool should_stop = false,
-        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now())
+    ResubscribeState poll_resubscribe(SubscribeFn &&subscribe_fn, bool should_stop = false,
+                                      std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now())
     {
         std::vector<std::string> instruments_copy;
         std::vector<char *> c_strings;
@@ -282,8 +280,8 @@ class SubscriptionTracker
     /// @param should_stop Callable `bool()` checked before sleeping/retrying
     /// @return true if re-subscription succeeded or no instruments were registered
     template <typename SubscribeFn, typename StopPredicate>
-    bool resubscribe_with_retry(SubscribeFn &&subscribe_fn, size_t max_attempts,
-                                std::chrono::milliseconds retry_delay, StopPredicate &&should_stop)
+    bool resubscribe_with_retry(SubscribeFn &&subscribe_fn, size_t max_attempts, std::chrono::milliseconds retry_delay,
+                                StopPredicate &&should_stop)
     {
         std::vector<std::string> instruments_copy;
         {

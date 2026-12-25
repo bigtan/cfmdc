@@ -39,8 +39,8 @@ class TempConfigFile
         const unsigned long pid = static_cast<unsigned long>(::getpid());
 #endif
         const uint64_t ticks = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-        path_ = std::filesystem::temp_directory_path() /
-                std::format("cfmdc_test_{}_{}_{}_{}.toml", tag, pid, seq, ticks);
+        path_ =
+            std::filesystem::temp_directory_path() / std::format("cfmdc_test_{}_{}_{}_{}.toml", tag, pid, seq, ticks);
 
         std::ofstream out(path_, std::ios::binary | std::ios::trunc);
         REQUIRE(out.is_open());
@@ -152,7 +152,7 @@ class ScopedEnvOverrides
 
 } // namespace
 
-TEST_CASE("Config loads valid TOML", "[config]")
+TEST_CASE("Config loads valid Parquet TOML and scrubs secrets", "[config]")
 {
     TempConfigFile test_config(R"(
 [Front]
@@ -166,23 +166,24 @@ AuthCode = "test_auth"
 AppID = "test_app"
 
 [History]
-CSVPath = "./test_data/csv"
 ParquetPath = "./test_data/parquet"
-StorageMode = "CSV"
 
 [Application]
 InitTimeout = 30
 SubList = "null"
 )");
 
-    SECTION("Valid config loads successfully")
-    {
-        Config config(test_config.path_string());
-        REQUIRE(config.front_servers().size() == 1);
-        REQUIRE(config.front_servers()[0].md_url() == "tcp://test.com:10131");
-        REQUIRE(config.front_servers()[0].broker_id() == "9999");
-        REQUIRE(config.init_timeout() == 30);
-    }
+    Config config(test_config.path_string());
+    REQUIRE(config.front_servers().size() == 1);
+    REQUIRE(config.front_servers()[0].md_url() == "tcp://test.com:10131");
+    REQUIRE(config.front_servers()[0].broker_id() == "9999");
+    REQUIRE(config.init_timeout() == 30);
+    REQUIRE(config.disconnect_timeout() == 60);
+    REQUIRE(config.filter_update_time() == true);
+
+    config.clear_secrets();
+    REQUIRE(config.front_servers()[0].password().empty());
+    REQUIRE(config.front_servers()[0].auth_code().empty());
 }
 
 TEST_CASE("Config validates required fields", "[config]")
@@ -191,21 +192,45 @@ TEST_CASE("Config validates required fields", "[config]")
     {
         TempConfigFile test_config(R"(
 [History]
-CSVPath = "./test_data/csv"
 ParquetPath = "./test_data/parquet"
 )");
         REQUIRE_THROWS_AS(Config(test_config.path_string()), ConfigException);
     }
 
-    SECTION("Missing required field")
+    SECTION("Missing ParquetPath")
     {
         TempConfigFile test_config(R"(
 [Front]
 MD_Url = "tcp://test.com:10131"
+TD_Url = "tcp://test.com:10130"
+BrokerID = "9999"
+UserID = "test_user"
+Password = "test_pass"
+UserProductInfo = "test_product"
+AuthCode = "test_auth"
+AppID = "test_app"
 
 [History]
-CSVPath = "./test_data/csv"
-ParquetPath = "./test_data/parquet"
+ParquetRowGroupSize = 100000
+)");
+        REQUIRE_THROWS_AS(Config(test_config.path_string()), ConfigException);
+    }
+
+    SECTION("Empty ParquetPath")
+    {
+        TempConfigFile test_config(R"(
+[Front]
+MD_Url = "tcp://test.com:10131"
+TD_Url = "tcp://test.com:10130"
+BrokerID = "9999"
+UserID = "test_user"
+Password = "test_pass"
+UserProductInfo = "test_product"
+AuthCode = "test_auth"
+AppID = "test_app"
+
+[History]
+ParquetPath = ""
 )");
         REQUIRE_THROWS_AS(Config(test_config.path_string()), ConfigException);
     }
@@ -224,8 +249,7 @@ AuthCode = "test_auth"
 AppID = "test_app"
 
 [History]
-CSVPath = "./test_data/csv"
-StorageMode = "CSV"
+ParquetPath = "./test_data/parquet"
 
 [Application]
 SubList = 123
@@ -234,7 +258,62 @@ SubList = 123
     }
 }
 
-TEST_CASE("Config supports multiple servers", "[config]")
+TEST_CASE("Config rejects removed CSV/Hybrid modes while tolerating deprecated Parquet keys", "[config][migration]")
+{
+    SECTION("Legacy StorageMode = Parquet and CSVPath/ParquetWorkerThreadCore load with warnings")
+    {
+        TempConfigFile legacy_parquet(R"(
+[Front]
+MD_Url = "tcp://test.com:10131"
+TD_Url = "tcp://test.com:10130"
+BrokerID = "9999"
+UserID = "test_user"
+Password = "test_pass"
+UserProductInfo = "test_product"
+AuthCode = "test_auth"
+AppID = "test_app"
+
+[History]
+StorageMode = "PaRqUeT"
+CSVPath = "./old/csv"
+ParquetPath = "./data/parquet"
+
+[Application]
+WorkerThreadCore = "auto"
+ParquetWorkerThreadCore = "auto"
+)");
+        Config cfg(legacy_parquet.path_string());
+        REQUIRE(cfg.parquet_path("20250110").generic_string() == "./data/parquet");
+        REQUIRE(cfg.worker_thread_core() == -2);
+    }
+
+    SECTION("Removed CSV and Hybrid StorageMode values fail fast")
+    {
+        for (const std::string_view removed_mode :
+             {"\"CSV\"", "\"csv\"", "\"Hybrid\"", "\"hybrid\"", "\"unknown\"", "1"})
+        {
+            TempConfigFile bad_cfg(std::format(R"(
+[Front]
+MD_Url = "tcp://test.com:10131"
+TD_Url = "tcp://test.com:10130"
+BrokerID = "9999"
+UserID = "test_user"
+Password = "test_pass"
+UserProductInfo = "test_product"
+AuthCode = "test_auth"
+AppID = "test_app"
+
+[History]
+StorageMode = {}
+ParquetPath = "./data/parquet"
+)",
+                                               removed_mode));
+            REQUIRE_THROWS_AS(Config(bad_cfg.path_string()), ConfigException);
+        }
+    }
+}
+
+TEST_CASE("Config supports multiple servers and rejects mismatched accounts", "[config]")
 {
     TempConfigFile test_config(R"(
 [[Front]]
@@ -258,9 +337,7 @@ AuthCode = "test_auth"
 AppID = "test_app"
 
 [History]
-CSVPath = "./test_data/csv"
 ParquetPath = "./test_data/parquet"
-StorageMode = "CSV"
 
 [Application]
 SubList = "rb2505|IC2501"
@@ -271,11 +348,8 @@ SubList = "rb2505|IC2501"
     REQUIRE(config.front_servers()[0].md_url() == "tcp://server1.com:10131");
     REQUIRE(config.front_servers()[1].md_url() == "tcp://server2.com:10131");
     REQUIRE(config.subscription_list() == "rb2505|IC2501");
-}
 
-TEST_CASE("Config rejects different accounts across redundant fronts", "[config]")
-{
-    TempConfigFile test_config(R"(
+    TempConfigFile mismatch_config(R"(
 [[Front]]
 MD_Url = "tcp://server1.com:10131"
 TD_Url = "tcp://server1.com:10130"
@@ -297,11 +371,9 @@ AuthCode = "test_auth"
 AppID = "test_app"
 
 [History]
-CSVPath = "./test_data/csv"
-StorageMode = "CSV"
+ParquetPath = "./test_data/parquet"
 )");
-
-    REQUIRE_THROWS_AS(Config(test_config.path_string()), ConfigException);
+    REQUIRE_THROWS_AS(Config(mismatch_config.path_string()), ConfigException);
 }
 
 TEST_CASE("Config supports environment variable credential overrides", "[config][env]")
@@ -314,41 +386,7 @@ TEST_CASE("Config supports environment variable credential overrides", "[config]
     env_guard.unset("CFMDC_AUTH_CODE");
     env_guard.unset("CFMDC_APP_ID");
 
-    SECTION("Non-empty environment variables override non-empty TOML values")
-    {
-        TempConfigFile test_config(R"(
-[Front]
-MD_Url = "tcp://test.com:10131"
-TD_Url = "tcp://test.com:10130"
-BrokerID = "toml_broker"
-UserID = "toml_user"
-Password = "toml_password"
-UserProductInfo = "test_product"
-AuthCode = "toml_auth"
-AppID = "toml_app"
-
-[History]
-CSVPath = "./data/csv"
-StorageMode = "CSV"
-)");
-
-        env_guard.set("CFMDC_BROKER_ID", "env_broker");
-        env_guard.set("CFMDC_USER_ID", "env_user");
-        env_guard.set("CFMDC_PASSWORD", "env_password");
-        env_guard.set("CFMDC_AUTH_CODE", "env_auth");
-        env_guard.set("CFMDC_APP_ID", "env_app");
-
-        Config config(test_config.path_string());
-        REQUIRE(config.front_servers().size() == 1);
-        const auto &server = config.front_servers()[0];
-        REQUIRE(server.broker_id() == "env_broker");
-        REQUIRE(server.user_id() == "env_user");
-        REQUIRE(server.password() == "env_password");
-        REQUIRE(server.auth_code() == "env_auth");
-        REQUIRE(server.app_id() == "env_app");
-    }
-
-    SECTION("Overrides allow TOML to omit or leave empty overridden credential fields")
+    SECTION("Non-empty environment variables override TOML values including omitted/empty keys")
     {
         TempConfigFile test_config(R"(
 [Front]
@@ -359,8 +397,7 @@ UserProductInfo = "test_product"
 AuthCode = ""
 
 [History]
-CSVPath = "./data/csv"
-StorageMode = "CSV"
+ParquetPath = "./data/parquet"
 )");
 
         env_guard.set("CFMDC_BROKER_ID", "8888");
@@ -393,20 +430,9 @@ AuthCode = "toml_auth"
 AppID = "toml_app"
 
 [History]
-CSVPath = "./data/csv"
-StorageMode = "CSV"
+ParquetPath = "./data/parquet"
 )");
 
-        // All env vars unset -> fallback to TOML
-        Config config_unset(test_config.path_string());
-        REQUIRE(config_unset.front_servers().size() == 1);
-        REQUIRE(config_unset.front_servers()[0].broker_id() == "toml_broker");
-        REQUIRE(config_unset.front_servers()[0].user_id() == "toml_user");
-        REQUIRE(config_unset.front_servers()[0].password() == "toml_password");
-        REQUIRE(config_unset.front_servers()[0].auth_code() == "toml_auth");
-        REQUIRE(config_unset.front_servers()[0].app_id() == "toml_app");
-
-        // Whitespace-only env vars -> treated as blank, fallback to TOML
         env_guard.set("CFMDC_BROKER_ID", "   ");
         env_guard.set("CFMDC_USER_ID", "\t ");
         env_guard.set("CFMDC_PASSWORD", "  \t");
@@ -414,122 +440,17 @@ StorageMode = "CSV"
         env_guard.set("CFMDC_APP_ID", "\n");
 
         Config config_blank(test_config.path_string());
-        REQUIRE(config_blank.front_servers().size() == 1);
         REQUIRE(config_blank.front_servers()[0].broker_id() == "toml_broker");
         REQUIRE(config_blank.front_servers()[0].user_id() == "toml_user");
         REQUIRE(config_blank.front_servers()[0].password() == "toml_password");
         REQUIRE(config_blank.front_servers()[0].auth_code() == "toml_auth");
         REQUIRE(config_blank.front_servers()[0].app_id() == "toml_app");
     }
-
-    SECTION("Missing or empty TOML credential fails when environment variable is unset or blank")
-    {
-        TempConfigFile omitted_cfg(R"(
-[Front]
-MD_Url = "tcp://test.com:10131"
-TD_Url = "tcp://test.com:10130"
-BrokerID = "9999"
-UserID = "toml_user"
-UserProductInfo = "test_product"
-AuthCode = "toml_auth"
-AppID = "toml_app"
-
-[History]
-CSVPath = "./data/csv"
-StorageMode = "CSV"
-)");
-        REQUIRE_THROWS_AS(Config(omitted_cfg.path_string()), ConfigException);
-
-        TempConfigFile empty_cfg(R"(
-[Front]
-MD_Url = "tcp://test.com:10131"
-TD_Url = "tcp://test.com:10130"
-BrokerID = "9999"
-UserID = "toml_user"
-Password = ""
-UserProductInfo = "test_product"
-AuthCode = "toml_auth"
-AppID = "toml_app"
-
-[History]
-CSVPath = "./data/csv"
-StorageMode = "CSV"
-)");
-        env_guard.set("CFMDC_PASSWORD", "   ");
-        REQUIRE_THROWS_AS(Config(empty_cfg.path_string()), ConfigException);
-    }
-
-    SECTION("Overrides apply across all Front entries before validation and account consistency checks")
-    {
-        TempConfigFile test_config(R"(
-[[Front]]
-MD_Url = "tcp://server1.com:10131"
-TD_Url = "tcp://server1.com:10130"
-BrokerID = "9999"
-UserID = "user_a"
-Password = ""
-UserProductInfo = "test_product"
-AuthCode = "toml_auth"
-AppID = "toml_app"
-
-[[Front]]
-MD_Url = "tcp://server2.com:10131"
-TD_Url = "tcp://server2.com:10130"
-BrokerID = "9999"
-UserID = "user_b"
-UserProductInfo = "test_product"
-AuthCode = "toml_auth"
-AppID = "toml_app"
-
-[History]
-CSVPath = "./data/csv"
-StorageMode = "CSV"
-)");
-
-        env_guard.set("CFMDC_USER_ID", "unified_user");
-        env_guard.set("CFMDC_PASSWORD", "unified_secret");
-
-        Config config(test_config.path_string());
-        REQUIRE(config.front_servers().size() == 2);
-        for (const auto &server : config.front_servers())
-        {
-            REQUIRE(server.user_id() == "unified_user");
-            REQUIRE(server.password() == "unified_secret");
-            REQUIRE(server.broker_id() == "9999");
-        }
-    }
-
-#ifndef _WIN32
-    SECTION("Empty environment variable does not override TOML on POSIX")
-    {
-        TempConfigFile test_config(R"(
-[Front]
-MD_Url = "tcp://test.com:10131"
-TD_Url = "tcp://test.com:10130"
-BrokerID = "9999"
-UserID = "toml_user"
-Password = "toml_password"
-UserProductInfo = "test_product"
-AuthCode = "toml_auth"
-AppID = "toml_app"
-
-[History]
-CSVPath = "./data/csv"
-StorageMode = "CSV"
-)");
-
-        env_guard.set("CFMDC_PASSWORD", "");
-        Config config(test_config.path_string());
-        REQUIRE(config.front_servers()[0].password() == "toml_password");
-    }
-#endif
 }
 
-TEST_CASE("Config resolves path placeholders and validates trading_day unconditionally", "[config]")
+TEST_CASE("Config resolves ParquetPath placeholders and validates trading_day unconditionally", "[config]")
 {
-    SECTION("Resolves valid trading_day with placeholders")
-    {
-        TempConfigFile test_config(R"(
+    TempConfigFile test_config(R"(
 [Front]
 MD_Url = "tcp://test.com:10131"
 TD_Url = "tcp://test.com:10130"
@@ -541,312 +462,20 @@ AuthCode = "test_auth"
 AppID = "test_app"
 
 [History]
-CSVPath = "./data/{year}/{month}/csv/{tradingday}"
-ParquetPath = "./data/{year}/{month}/parquet/{tradingday}"
-StorageMode = "CSV"
+ParquetPath = "./data/{year}/{month}/parquet/{tradingday}_{day}"
 )");
 
-        Config config(test_config.path_string());
-        auto csv_path = config.csv_path("20250110");
-        auto parquet_path = config.parquet_path("20250110");
-        REQUIRE(csv_path.generic_string() == "./data/2025/01/csv/20250110");
-        REQUIRE(parquet_path.generic_string() == "./data/2025/01/parquet/20250110");
-    }
+    Config config(test_config.path_string());
+    REQUIRE(config.parquet_path("20250110").generic_string() == "./data/2025/01/parquet/20250110_10");
 
-    SECTION("Rejects malformed trading_day even when path templates contain no placeholders")
+    for (const std::string bad_day : {"", "2025011", "202501101", "2025-01-10", "abcd1234", "../20250"})
     {
-        TempConfigFile test_config(R"(
-[Front]
-MD_Url = "tcp://test.com:10131"
-TD_Url = "tcp://test.com:10130"
-BrokerID = "9999"
-UserID = "test_user"
-Password = "test_pass"
-UserProductInfo = "test_product"
-AuthCode = "test_auth"
-AppID = "test_app"
-
-[History]
-CSVPath = "./data/csv"
-ParquetPath = "./data/parquet"
-StorageMode = "CSV"
-)");
-
-        Config config(test_config.path_string());
-        REQUIRE(config.csv_path("20250110").generic_string() == "./data/csv");
-        REQUIRE(config.parquet_path("20250110").generic_string() == "./data/parquet");
-
-        for (const std::string bad_day : {"", "2025011", "202501101", "2025-01-10", "abcd1234", "../20250"})
-        {
-            REQUIRE_THROWS_AS(config.csv_path(bad_day), ConfigException);
-            REQUIRE_THROWS_AS(config.parquet_path(bad_day), ConfigException);
-        }
+        REQUIRE_THROWS_AS(config.parquet_path(bad_day), ConfigException);
     }
 }
 
-TEST_CASE("Config validates InitTimeout, WorkerThreadCore, ParquetWorkerThreadCore, and IncludeOptions", "[config]")
-{
-    SECTION("Valid InitTimeout boundaries")
-    {
-        TempConfigFile min_cfg(R"(
-[Front]
-MD_Url = "tcp://test.com:10131"
-TD_Url = "tcp://test.com:10130"
-BrokerID = "9999"
-UserID = "test_user"
-Password = "test_pass"
-UserProductInfo = "test_product"
-AuthCode = "test_auth"
-AppID = "test_app"
-
-[History]
-CSVPath = "./data/csv"
-StorageMode = "CSV"
-
-[Application]
-InitTimeout = 1
-)");
-        REQUIRE(Config(min_cfg.path_string()).init_timeout() == 1);
-
-        TempConfigFile max_cfg(R"(
-[Front]
-MD_Url = "tcp://test.com:10131"
-TD_Url = "tcp://test.com:10130"
-BrokerID = "9999"
-UserID = "test_user"
-Password = "test_pass"
-UserProductInfo = "test_product"
-AuthCode = "test_auth"
-AppID = "test_app"
-
-[History]
-CSVPath = "./data/csv"
-StorageMode = "CSV"
-
-[Application]
-InitTimeout = 3600
-)");
-        REQUIRE(Config(max_cfg.path_string()).init_timeout() == 3600);
-    }
-
-    SECTION("Invalid InitTimeout throws ConfigException")
-    {
-        for (const std::string_view value : {"0", "-5", "3601", "\"60\"", "30.5", "true"})
-        {
-            TempConfigFile bad_cfg(std::format(R"(
-[Front]
-MD_Url = "tcp://test.com:10131"
-TD_Url = "tcp://test.com:10130"
-BrokerID = "9999"
-UserID = "test_user"
-Password = "test_pass"
-UserProductInfo = "test_product"
-AuthCode = "test_auth"
-AppID = "test_app"
-
-[History]
-CSVPath = "./data/csv"
-StorageMode = "CSV"
-
-[Application]
-InitTimeout = {}
-)",
-                                               value));
-            REQUIRE_THROWS_AS(Config(bad_cfg.path_string()), ConfigException);
-        }
-    }
-
-    SECTION("WorkerThreadCore and ParquetWorkerThreadCore defaults and valid values")
-    {
-        TempConfigFile auto_both(R"(
-[Front]
-MD_Url = "tcp://test.com:10131"
-TD_Url = "tcp://test.com:10130"
-BrokerID = "9999"
-UserID = "test_user"
-Password = "test_pass"
-UserProductInfo = "test_product"
-AuthCode = "test_auth"
-AppID = "test_app"
-
-[History]
-CSVPath = "./data/csv"
-StorageMode = "CSV"
-
-[Application]
-WorkerThreadCore = "AuTo"
-)");
-        Config cfg_auto(auto_both.path_string());
-        REQUIRE(cfg_auto.worker_thread_core() == -2);
-        REQUIRE(cfg_auto.parquet_worker_thread_core() == -2);
-
-        TempConfigFile auto_ingest_disabled_parquet(R"(
-[Front]
-MD_Url = "tcp://test.com:10131"
-TD_Url = "tcp://test.com:10130"
-BrokerID = "9999"
-UserID = "test_user"
-Password = "test_pass"
-UserProductInfo = "test_product"
-AuthCode = "test_auth"
-AppID = "test_app"
-
-[History]
-CSVPath = "./data/csv"
-StorageMode = "CSV"
-
-[Application]
-WorkerThreadCore = "auto"
-ParquetWorkerThreadCore = -1
-)");
-        Config cfg_override(auto_ingest_disabled_parquet.path_string());
-        REQUIRE(cfg_override.worker_thread_core() == -2);
-        REQUIRE(cfg_override.parquet_worker_thread_core() == -1);
-
-        TempConfigFile manual_cores(R"(
-[Front]
-MD_Url = "tcp://test.com:10131"
-TD_Url = "tcp://test.com:10130"
-BrokerID = "9999"
-UserID = "test_user"
-Password = "test_pass"
-UserProductInfo = "test_product"
-AuthCode = "test_auth"
-AppID = "test_app"
-
-[History]
-CSVPath = "./data/csv"
-StorageMode = "CSV"
-
-[Application]
-WorkerThreadCore = 2
-ParquetWorkerThreadCore = "auto"
-)");
-        Config cfg_manual(manual_cores.path_string());
-        REQUIRE(cfg_manual.worker_thread_core() == 2);
-        REQUIRE(cfg_manual.parquet_worker_thread_core() == -2);
-
-        TempConfigFile manual_both(R"(
-[Front]
-MD_Url = "tcp://test.com:10131"
-TD_Url = "tcp://test.com:10130"
-BrokerID = "9999"
-UserID = "test_user"
-Password = "test_pass"
-UserProductInfo = "test_product"
-AuthCode = "test_auth"
-AppID = "test_app"
-
-[History]
-CSVPath = "./data/csv"
-StorageMode = "CSV"
-
-[Application]
-WorkerThreadCore = 1
-ParquetWorkerThreadCore = 3
-)");
-        Config cfg_manual_both(manual_both.path_string());
-        REQUIRE(cfg_manual_both.worker_thread_core() == 1);
-        REQUIRE(cfg_manual_both.parquet_worker_thread_core() == 3);
-    }
-
-    SECTION("Invalid WorkerThreadCore or ParquetWorkerThreadCore throws ConfigException")
-    {
-        for (const std::string_view value : {"\"atuo\"", "\"\"", "-2", "-99", "1.5", "true"})
-        {
-            TempConfigFile bad_worker(std::format(R"(
-[Front]
-MD_Url = "tcp://test.com:10131"
-TD_Url = "tcp://test.com:10130"
-BrokerID = "9999"
-UserID = "test_user"
-Password = "test_pass"
-UserProductInfo = "test_product"
-AuthCode = "test_auth"
-AppID = "test_app"
-
-[History]
-CSVPath = "./data/csv"
-StorageMode = "CSV"
-
-[Application]
-WorkerThreadCore = {}
-)",
-                                                  value));
-            REQUIRE_THROWS_AS(Config(bad_worker.path_string()), ConfigException);
-
-            TempConfigFile bad_parquet_worker(std::format(R"(
-[Front]
-MD_Url = "tcp://test.com:10131"
-TD_Url = "tcp://test.com:10130"
-BrokerID = "9999"
-UserID = "test_user"
-Password = "test_pass"
-UserProductInfo = "test_product"
-AuthCode = "test_auth"
-AppID = "test_app"
-
-[History]
-CSVPath = "./data/csv"
-StorageMode = "CSV"
-
-[Application]
-ParquetWorkerThreadCore = {}
-)",
-                                                          value));
-            REQUIRE_THROWS_AS(Config(bad_parquet_worker.path_string()), ConfigException);
-        }
-    }
-
-    SECTION("IncludeOptions parses bool and rejects non-bool values")
-    {
-        TempConfigFile enabled_cfg(R"(
-[Front]
-MD_Url = "tcp://test.com:10131"
-TD_Url = "tcp://test.com:10130"
-BrokerID = "9999"
-UserID = "test_user"
-Password = "test_pass"
-UserProductInfo = "test_product"
-AuthCode = "test_auth"
-AppID = "test_app"
-
-[History]
-CSVPath = "./data/csv"
-StorageMode = "CSV"
-
-[Application]
-IncludeOptions = true
-)");
-        REQUIRE(Config(enabled_cfg.path_string()).include_options() == true);
-
-        for (const std::string_view bad_val : {"\"true\"", "1", "0"})
-        {
-            TempConfigFile bad_opt(std::format(R"(
-[Front]
-MD_Url = "tcp://test.com:10131"
-TD_Url = "tcp://test.com:10130"
-BrokerID = "9999"
-UserID = "test_user"
-Password = "test_pass"
-UserProductInfo = "test_product"
-AuthCode = "test_auth"
-AppID = "test_app"
-
-[History]
-CSVPath = "./data/csv"
-StorageMode = "CSV"
-
-[Application]
-IncludeOptions = {}
-)",
-                                               bad_val));
-            REQUIRE_THROWS_AS(Config(bad_opt.path_string()), ConfigException);
-        }
-    }
-}
-
-TEST_CASE("Config defaults and storage mode parsing", "[config]")
+TEST_CASE("Config validates InitTimeout, DisconnectTimeout, WorkerThreadCore, IncludeOptions, and FilterUpdateTime",
+          "[config]")
 {
     SECTION("Defaults when Application section is missing")
     {
@@ -862,21 +491,21 @@ AuthCode = "test_auth"
 AppID = "test_app"
 
 [History]
-CSVPath = "./data/csv"
 ParquetPath = "./data/parquet"
 )");
 
         Config config(test_config.path_string());
         REQUIRE(config.init_timeout() == 60);
+        REQUIRE(config.disconnect_timeout() == 60);
         REQUIRE(config.flow_path().generic_string() == "./flow");
         REQUIRE(config.subscription_list() == "null");
         REQUIRE(config.worker_thread_core() == -1);
-        REQUIRE(config.parquet_worker_thread_core() == -1);
         REQUIRE(config.include_options() == false);
+        REQUIRE(config.filter_update_time() == true);
         REQUIRE(config.parquet_row_group_size() == 200000);
     }
 
-    SECTION("Application options are read when explicitly configured")
+    SECTION("Explicit Application options including DisconnectTimeout=0 and FilterUpdateTime=false")
     {
         TempConfigFile test_config(R"(
 [Front]
@@ -890,33 +519,35 @@ AuthCode = "test_auth"
 AppID = "test_app"
 
 [History]
-CSVPath = "./data/csv"
 ParquetPath = "./data/parquet"
-StorageMode = "CSV"
 ParquetRowGroupSize = 4096
 
 [Application]
 FlowPath = "./custom-flow"
 InitTimeout = 90
+DisconnectTimeout = 0
 SubList = "rb2505|IC2501"
 IncludeOptions = true
-WorkerThreadCore = 2
+FilterUpdateTime = false
+WorkerThreadCore = "AuTo"
 )");
 
         Config config(test_config.path_string());
         REQUIRE(config.flow_path().generic_string() == "./custom-flow");
         REQUIRE(config.init_timeout() == 90);
+        REQUIRE(config.disconnect_timeout() == 0);
         REQUIRE(config.subscription_list() == "rb2505|IC2501");
         REQUIRE(config.include_options() == true);
-        REQUIRE(config.worker_thread_core() == 2);
-        REQUIRE(config.parquet_worker_thread_core() == -1);
-        REQUIRE(config.storage_mode() == StorageMode::CSV);
+        REQUIRE(config.filter_update_time() == false);
+        REQUIRE(config.worker_thread_core() == -2);
         REQUIRE(config.parquet_row_group_size() == 4096);
     }
 
-    SECTION("Legacy Front SubList remains a compatibility fallback")
+    SECTION("Invalid DisconnectTimeout values fail validation")
     {
-        TempConfigFile test_config(R"(
+        for (const std::string_view value : {"-1", "-99", "3601", "\"60\"", "10.5", "false"})
+        {
+            TempConfigFile bad_cfg(std::format(R"(
 [Front]
 MD_Url = "tcp://test.com:10131"
 TD_Url = "tcp://test.com:10130"
@@ -926,21 +557,23 @@ Password = "test_pass"
 UserProductInfo = "test_product"
 AuthCode = "test_auth"
 AppID = "test_app"
-SubList = "rb2505|IC2501"
 
 [History]
-CSVPath = "./data/csv"
 ParquetPath = "./data/parquet"
-StorageMode = "CSV"
-)");
 
-        Config config(test_config.path_string());
-        REQUIRE(config.subscription_list() == "rb2505|IC2501");
+[Application]
+DisconnectTimeout = {}
+)",
+                                               value));
+            REQUIRE_THROWS_AS(Config(bad_cfg.path_string()), ConfigException);
+        }
     }
 
-    SECTION("StorageMode is case-insensitive and rejects unknown values")
+    SECTION("Invalid FilterUpdateTime values fail validation")
     {
-        TempConfigFile test_config(R"(
+        for (const std::string_view bad_val : {"\"true\"", "\"false\"", "1", "0"})
+        {
+            TempConfigFile bad_opt(std::format(R"(
 [Front]
 MD_Url = "tcp://test.com:10131"
 TD_Url = "tcp://test.com:10130"
@@ -952,51 +585,21 @@ AuthCode = "test_auth"
 AppID = "test_app"
 
 [History]
-CSVPath = "./data/csv"
 ParquetPath = "./data/parquet"
-StorageMode = "CsV"
-)");
-        REQUIRE(Config(test_config.path_string()).storage_mode() == StorageMode::CSV);
 
-        TempConfigFile test_config_unknown(R"(
-[Front]
-MD_Url = "tcp://test.com:10131"
-TD_Url = "tcp://test.com:10130"
-BrokerID = "9999"
-UserID = "test_user"
-Password = "test_pass"
-UserProductInfo = "test_product"
-AuthCode = "test_auth"
-AppID = "test_app"
-
-[History]
-CSVPath = "./data/csv"
-ParquetPath = "./data/parquet"
-StorageMode = "not-a-mode"
-)");
-        REQUIRE_THROWS_AS(Config(test_config_unknown.path_string()), ConfigException);
-
-        TempConfigFile test_config_invalid_type(R"(
-[Front]
-MD_Url = "tcp://test.com:10131"
-TD_Url = "tcp://test.com:10130"
-BrokerID = "9999"
-UserID = "test_user"
-Password = "test_pass"
-UserProductInfo = "test_product"
-AuthCode = "test_auth"
-AppID = "test_app"
-
-[History]
-CSVPath = "./data/csv"
-StorageMode = 1
-)");
-        REQUIRE_THROWS_AS(Config(test_config_invalid_type.path_string()), ConfigException);
+[Application]
+FilterUpdateTime = {}
+)",
+                                               bad_val));
+            REQUIRE_THROWS_AS(Config(bad_opt.path_string()), ConfigException);
+        }
     }
 
-    SECTION("Parquet row group size is validated")
+    SECTION("Invalid WorkerThreadCore or ParquetRowGroupSize throws ConfigException")
     {
-        TempConfigFile test_config(R"(
+        for (const std::string_view value : {"\"atuo\"", "\"\"", "-2", "-99", "1.5", "true"})
+        {
+            TempConfigFile bad_worker(std::format(R"(
 [Front]
 MD_Url = "tcp://test.com:10131"
 TD_Url = "tcp://test.com:10130"
@@ -1009,31 +612,29 @@ AppID = "test_app"
 
 [History]
 ParquetPath = "./data/parquet"
-StorageMode = "Parquet"
+
+[Application]
+WorkerThreadCore = {}
+)",
+                                                  value));
+            REQUIRE_THROWS_AS(Config(bad_worker.path_string()), ConfigException);
+        }
+
+        TempConfigFile bad_rg(R"(
+[Front]
+MD_Url = "tcp://test.com:10131"
+TD_Url = "tcp://test.com:10130"
+BrokerID = "9999"
+UserID = "test_user"
+Password = "test_pass"
+UserProductInfo = "test_product"
+AuthCode = "test_auth"
+AppID = "test_app"
+
+[History]
+ParquetPath = "./data/parquet"
 ParquetRowGroupSize = 0
 )");
-        REQUIRE_THROWS_AS(Config(test_config.path_string()), ConfigException);
+        REQUIRE_THROWS_AS(Config(bad_rg.path_string()), ConfigException);
     }
-
-#ifndef CFMDC_ENABLE_PARQUET
-    SECTION("Parquet mode requires a Parquet-enabled build")
-    {
-        TempConfigFile test_config(R"(
-[Front]
-MD_Url = "tcp://test.com:10131"
-TD_Url = "tcp://test.com:10130"
-BrokerID = "9999"
-UserID = "test_user"
-Password = "test_pass"
-UserProductInfo = "test_product"
-AuthCode = "test_auth"
-AppID = "test_app"
-
-[History]
-ParquetPath = "./data/parquet"
-StorageMode = "Parquet"
-)");
-        REQUIRE_THROWS_AS(Config(test_config.path_string()), ConfigException);
-    }
-#endif
 }

@@ -1,10 +1,7 @@
 #include "cfmdc/utils/ParquetWriter.h"
 
-#ifdef CFMDC_ENABLE_PARQUET
-
 #include <arrow/api.h>
 #include <arrow/io/file.h>
-#include <parquet/arrow/reader.h>
 #include <parquet/arrow/writer.h>
 #include <parquet/exception.h>
 #include <spdlog/spdlog.h>
@@ -40,10 +37,28 @@ inline void append_bounded_string(arrow::StringBuilder &builder, std::string_vie
     check_arrow_status(builder.Append(sv.data(), static_cast<int32_t>(sv.size())));
 }
 
-inline void append_ctp_double(arrow::DoubleBuilder &builder, double value)
+inline void append_ctp_double_unsafe(arrow::DoubleBuilder &builder, double value) noexcept
 {
-    check_arrow_status(is_valid_ctp_price(value) ? builder.Append(value) : builder.AppendNull());
+    if (is_valid_ctp_price(value))
+    {
+        // Normalize -0.0 to +0.0 for deterministic binary representation
+        if (value == 0.0)
+        {
+            value = 0.0;
+        }
+        builder.UnsafeAppend(value);
+    }
+    else
+    {
+        builder.UnsafeAppendNull();
+    }
 }
+
+struct RowSortKey
+{
+    std::string_view instrument_id;
+    uint32_t index;
+};
 
 } // namespace
 
@@ -87,8 +102,43 @@ class ParquetMarketDataWriter::Impl
     arrow::DoubleBuilder average_price_builder;
     arrow::StringBuilder action_day_builder;
 
-    // Row-group buffer. write() only copies rows here; Arrow builders are touched in flush_buffer().
+    // Row-group buffer and reusable index-sort buffer
     std::vector<MarketTick> row_buffer;
+    std::vector<RowSortKey> sort_keys;
+
+    void reset_all_builders() noexcept
+    {
+        trading_day_builder.Reset();
+        instrument_id_builder.Reset();
+        exchange_id_builder.Reset();
+        last_price_builder.Reset();
+        pre_settlement_price_builder.Reset();
+        pre_close_price_builder.Reset();
+        pre_open_interest_builder.Reset();
+        open_price_builder.Reset();
+        highest_price_builder.Reset();
+        lowest_price_builder.Reset();
+        volume_builder.Reset();
+        turnover_builder.Reset();
+        open_interest_builder.Reset();
+        close_price_builder.Reset();
+        settlement_price_builder.Reset();
+        upper_limit_price_builder.Reset();
+        lower_limit_price_builder.Reset();
+        pre_delta_builder.Reset();
+        curr_delta_builder.Reset();
+        update_time_builder.Reset();
+        update_millisec_builder.Reset();
+        for (int i = 0; i < 5; ++i)
+        {
+            bid_price_builders[i].Reset();
+            bid_volume_builders[i].Reset();
+            ask_price_builders[i].Reset();
+            ask_volume_builders[i].Reset();
+        }
+        average_price_builder.Reset();
+        action_day_builder.Reset();
+    }
 };
 
 ParquetMarketDataWriter::ParquetMarketDataWriter(const std::filesystem::path &file_path, const Config &config)
@@ -96,26 +146,30 @@ ParquetMarketDataWriter::ParquetMarketDataWriter(const std::filesystem::path &fi
 {
     try
     {
-        impl_->row_buffer.reserve(std::max<size_t>(1, config_.row_group_size));
+        const size_t initial_cap = std::max<size_t>(1, config_.row_group_size);
+        impl_->row_buffer.reserve(initial_cap);
+        impl_->sort_keys.reserve(initial_cap);
 
-        // Create schema
         initialize_schema();
 
-        // Open output file
-        auto result = arrow::io::FileOutputStream::Open(file_path.string());
+        // Arrow expects UTF-8 paths on all platforms including Windows
+        const std::string utf8_path = path_to_utf8_string(file_path);
+        auto result = arrow::io::FileOutputStream::Open(utf8_path);
         if (!result.ok())
         {
             throw std::runtime_error("Failed to open file: " + result.status().ToString());
         }
         impl_->outfile = *result;
 
-        // Configure Parquet properties
         parquet::WriterProperties::Builder props_builder;
-        props_builder.max_row_group_length(config_.row_group_size);
+        props_builder.max_row_group_length(static_cast<int64_t>(initial_cap));
 
-        // Set compression
-        parquet::Compression::type compression_type = parquet::Compression::SNAPPY;
-        if (config_.compression == "gzip")
+        parquet::Compression::type compression_type = parquet::Compression::ZSTD;
+        if (config_.compression == "snappy")
+        {
+            compression_type = parquet::Compression::SNAPPY;
+        }
+        else if (config_.compression == "gzip")
         {
             compression_type = parquet::Compression::GZIP;
         }
@@ -165,11 +219,8 @@ ParquetMarketDataWriter::ParquetMarketDataWriter(const std::filesystem::path &fi
         }
 
         auto props = props_builder.build();
-
-        // Create Arrow writer properties
         auto arrow_props = parquet::ArrowWriterProperties::Builder().build();
 
-        // Create the Parquet writer
         auto writer_result = parquet::arrow::FileWriter::Open(*impl_->schema, arrow::default_memory_pool(),
                                                               impl_->outfile, props, arrow_props);
         if (!writer_result.ok())
@@ -178,8 +229,8 @@ ParquetMarketDataWriter::ParquetMarketDataWriter(const std::filesystem::path &fi
         }
         impl_->writer = std::move(*writer_result);
 
-        spdlog::info("Parquet writer created: {}, compression: {}, row_group_size: {}", file_path.string(),
-                     config_.compression, config_.row_group_size);
+        spdlog::info("Parquet writer created: {}, compression: {}, row_group_size: {}", utf8_path, config_.compression,
+                     config_.row_group_size);
     }
     catch (const std::exception &ex)
     {
@@ -203,16 +254,7 @@ bool ParquetMarketDataWriter::close()
         return true;
     }
 
-    bool success = true;
-    try
-    {
-        flush();
-    }
-    catch (const std::exception &ex)
-    {
-        spdlog::error("Failed to flush Parquet writer during close: {}", ex.what());
-        success = false;
-    }
+    bool success = flush();
 
     if (impl_->writer)
     {
@@ -240,8 +282,8 @@ bool ParquetMarketDataWriter::close()
 
 void ParquetMarketDataWriter::initialize_schema()
 {
-    // Define schema for market data
     std::vector<std::shared_ptr<arrow::Field>> fields;
+    fields.reserve(43);
 
     fields.push_back(arrow::field("TradingDay", arrow::utf8()));
     fields.push_back(arrow::field("InstrumentID", arrow::utf8()));
@@ -265,7 +307,6 @@ void ParquetMarketDataWriter::initialize_schema()
     fields.push_back(arrow::field("UpdateTime", arrow::utf8()));
     fields.push_back(arrow::field("UpdateMillisec", arrow::int32()));
 
-    // Five levels of bid/ask
     for (int i = 1; i <= 5; ++i)
     {
         fields.push_back(arrow::field("BidPrice" + std::to_string(i), arrow::float64()));
@@ -282,12 +323,16 @@ void ParquetMarketDataWriter::initialize_schema()
 
 bool ParquetMarketDataWriter::write(const MarketTick &tick)
 {
+    if (closed_)
+    {
+        return false;
+    }
+
     try
     {
         append_to_buffer(tick);
         record_count_++;
 
-        // Flush one row group at a time to avoid building and concatenating many small tables.
         if (impl_->row_buffer.size() >= std::max<size_t>(1, config_.row_group_size))
         {
             flush_buffer();
@@ -312,18 +357,40 @@ void ParquetMarketDataWriter::flush_buffer()
     auto &rows = impl_->row_buffer;
     if (rows.empty())
     {
-        return; // Nothing to flush
+        return;
     }
 
     try
     {
-        // Sort rows by InstrumentID before columnar encoding to maximize RLE/ZSTD/BYTE_STREAM_SPLIT
-        // locality while strictly preserving intra-instrument arrival order.
-        std::stable_sort(rows.begin(), rows.end(), [](const MarketTick &a, const MarketTick &b) {
-            return bounded_sv(a.instrument_id) < bounded_sv(b.instrument_id);
-        });
+        const size_t n = rows.size();
+        const auto row_count = static_cast<int64_t>(n);
 
-        const auto row_count = static_cast<int64_t>(rows.size());
+        // Build lightweight sort keys in a single pass while summing exact variable string lengths.
+        // Sorting 24-byte keys with index tie-breaking achieves stable InstrumentID ordering with
+        // zero 72-MB merge buffer allocations and zero 384-byte MarketTick moves.
+        auto &keys = impl_->sort_keys;
+        keys.resize(n);
+        int64_t total_trading_day_bytes = 0;
+        int64_t total_instrument_bytes = 0;
+        int64_t total_exchange_bytes = 0;
+        int64_t total_update_time_bytes = 0;
+        int64_t total_action_day_bytes = 0;
+
+        for (size_t i = 0; i < n; ++i)
+        {
+            const auto &r = rows[i];
+            const std::string_view inst_sv = bounded_sv(r.instrument_id);
+            keys[i] = RowSortKey{inst_sv, static_cast<uint32_t>(i)};
+            total_trading_day_bytes += static_cast<int64_t>(bounded_sv(r.trading_day).size());
+            total_instrument_bytes += static_cast<int64_t>(inst_sv.size());
+            total_exchange_bytes += static_cast<int64_t>(bounded_sv(r.exchange_id).size());
+            total_update_time_bytes += static_cast<int64_t>(bounded_sv(r.update_time).size());
+            total_action_day_bytes += static_cast<int64_t>(bounded_sv(r.action_day).size());
+        }
+
+        std::sort(keys.begin(), keys.end(), [](const RowSortKey &a, const RowSortKey &b) noexcept {
+            return a.instrument_id != b.instrument_id ? (a.instrument_id < b.instrument_id) : (a.index < b.index);
+        });
 
 #define RESERVE_BUILDER(builder) check_arrow_status((builder).Reserve(row_count))
 #define RESERVE_STRING_BUILDER(builder, bytes)                                                                         \
@@ -333,9 +400,9 @@ void ParquetMarketDataWriter::flush_buffer()
         check_arrow_status((builder).ReserveData(bytes));                                                              \
     } while (0)
 
-        RESERVE_STRING_BUILDER(impl_->trading_day_builder, row_count * 8);
-        RESERVE_STRING_BUILDER(impl_->instrument_id_builder, row_count * 16);
-        RESERVE_STRING_BUILDER(impl_->exchange_id_builder, row_count * 6);
+        RESERVE_STRING_BUILDER(impl_->trading_day_builder, total_trading_day_bytes);
+        RESERVE_STRING_BUILDER(impl_->instrument_id_builder, total_instrument_bytes);
+        RESERVE_STRING_BUILDER(impl_->exchange_id_builder, total_exchange_bytes);
         RESERVE_BUILDER(impl_->last_price_builder);
         RESERVE_BUILDER(impl_->pre_settlement_price_builder);
         RESERVE_BUILDER(impl_->pre_close_price_builder);
@@ -352,7 +419,7 @@ void ParquetMarketDataWriter::flush_buffer()
         RESERVE_BUILDER(impl_->lower_limit_price_builder);
         RESERVE_BUILDER(impl_->pre_delta_builder);
         RESERVE_BUILDER(impl_->curr_delta_builder);
-        RESERVE_STRING_BUILDER(impl_->update_time_builder, row_count * 8);
+        RESERVE_STRING_BUILDER(impl_->update_time_builder, total_update_time_bytes);
         RESERVE_BUILDER(impl_->update_millisec_builder);
 
         for (int i = 0; i < 5; ++i)
@@ -364,55 +431,55 @@ void ParquetMarketDataWriter::flush_buffer()
         }
 
         RESERVE_BUILDER(impl_->average_price_builder);
-        RESERVE_STRING_BUILDER(impl_->action_day_builder, row_count * 8);
+        RESERVE_STRING_BUILDER(impl_->action_day_builder, total_action_day_bytes);
 
 #undef RESERVE_STRING_BUILDER
 #undef RESERVE_BUILDER
 
-        for (const auto &row : rows)
+        for (const auto &key : keys)
         {
+            const auto &row = rows[key.index];
             append_bounded_string(impl_->trading_day_builder, bounded_sv(row.trading_day));
-            append_bounded_string(impl_->instrument_id_builder, bounded_sv(row.instrument_id));
+            append_bounded_string(impl_->instrument_id_builder, key.instrument_id);
             append_bounded_string(impl_->exchange_id_builder, bounded_sv(row.exchange_id));
-            append_ctp_double(impl_->last_price_builder, row.last_price);
-            append_ctp_double(impl_->pre_settlement_price_builder, row.pre_settlement_price);
-            append_ctp_double(impl_->pre_close_price_builder, row.pre_close_price);
-            append_ctp_double(impl_->pre_open_interest_builder, row.pre_open_interest);
-            append_ctp_double(impl_->open_price_builder, row.open_price);
-            append_ctp_double(impl_->highest_price_builder, row.highest_price);
-            append_ctp_double(impl_->lowest_price_builder, row.lowest_price);
+            append_ctp_double_unsafe(impl_->last_price_builder, row.last_price);
+            append_ctp_double_unsafe(impl_->pre_settlement_price_builder, row.pre_settlement_price);
+            append_ctp_double_unsafe(impl_->pre_close_price_builder, row.pre_close_price);
+            append_ctp_double_unsafe(impl_->pre_open_interest_builder, row.pre_open_interest);
+            append_ctp_double_unsafe(impl_->open_price_builder, row.open_price);
+            append_ctp_double_unsafe(impl_->highest_price_builder, row.highest_price);
+            append_ctp_double_unsafe(impl_->lowest_price_builder, row.lowest_price);
             impl_->volume_builder.UnsafeAppend(row.volume);
-            append_ctp_double(impl_->turnover_builder, row.turnover);
-            append_ctp_double(impl_->open_interest_builder, row.open_interest);
-            append_ctp_double(impl_->close_price_builder, row.close_price);
-            append_ctp_double(impl_->settlement_price_builder, row.settlement_price);
-            append_ctp_double(impl_->upper_limit_price_builder, row.upper_limit_price);
-            append_ctp_double(impl_->lower_limit_price_builder, row.lower_limit_price);
-            append_ctp_double(impl_->pre_delta_builder, row.pre_delta);
-            append_ctp_double(impl_->curr_delta_builder, row.curr_delta);
+            append_ctp_double_unsafe(impl_->turnover_builder, row.turnover);
+            append_ctp_double_unsafe(impl_->open_interest_builder, row.open_interest);
+            append_ctp_double_unsafe(impl_->close_price_builder, row.close_price);
+            append_ctp_double_unsafe(impl_->settlement_price_builder, row.settlement_price);
+            append_ctp_double_unsafe(impl_->upper_limit_price_builder, row.upper_limit_price);
+            append_ctp_double_unsafe(impl_->lower_limit_price_builder, row.lower_limit_price);
+            append_ctp_double_unsafe(impl_->pre_delta_builder, row.pre_delta);
+            append_ctp_double_unsafe(impl_->curr_delta_builder, row.curr_delta);
             append_bounded_string(impl_->update_time_builder, bounded_sv(row.update_time));
             impl_->update_millisec_builder.UnsafeAppend(row.update_millisec);
 
             for (size_t i = 0; i < 5; ++i)
             {
-                append_ctp_double(impl_->bid_price_builders[i], row.bid_price[i]);
+                append_ctp_double_unsafe(impl_->bid_price_builders[i], row.bid_price[i]);
                 impl_->bid_volume_builders[i].UnsafeAppend(row.bid_volume[i]);
-                append_ctp_double(impl_->ask_price_builders[i], row.ask_price[i]);
+                append_ctp_double_unsafe(impl_->ask_price_builders[i], row.ask_price[i]);
                 impl_->ask_volume_builders[i].UnsafeAppend(row.ask_volume[i]);
             }
 
-            append_ctp_double(impl_->average_price_builder, row.average_price);
+            append_ctp_double_unsafe(impl_->average_price_builder, row.average_price);
             append_bounded_string(impl_->action_day_builder, bounded_sv(row.action_day));
         }
 
-        // Finish all builders and create arrays
         std::vector<std::shared_ptr<arrow::Array>> arrays;
         arrays.reserve(impl_->schema->num_fields());
 
 #define FINISH_BUILDER(builder)                                                                                        \
     do                                                                                                                 \
     {                                                                                                                  \
-        auto result = builder.Finish();                                                                                \
+        auto result = (builder).Finish();                                                                              \
         if (!result.ok())                                                                                              \
         {                                                                                                              \
             throw std::runtime_error(result.status().ToString());                                                      \
@@ -459,7 +526,6 @@ void ParquetMarketDataWriter::flush_buffer()
 
 #undef FINISH_BUILDER
 
-        // Create table from arrays
         auto table = arrow::Table::Make(impl_->schema, arrays);
 
         auto status = impl_->writer->WriteTable(*table, table->num_rows());
@@ -470,18 +536,29 @@ void ParquetMarketDataWriter::flush_buffer()
 
         spdlog::debug("Wrote row group with {} records", table->num_rows());
 
+        keys.clear();
         rows.clear();
     }
     catch (const std::exception &ex)
     {
-        spdlog::error("Failed to flush buffer: {}", ex.what());
+        impl_->reset_all_builders();
+        spdlog::error("Failed to flush Parquet row group buffer: {}", ex.what());
         throw;
     }
 }
 
-void ParquetMarketDataWriter::flush()
+bool ParquetMarketDataWriter::flush()
 {
-    flush_buffer();
+    try
+    {
+        flush_buffer();
+        return true;
+    }
+    catch (const std::exception &ex)
+    {
+        spdlog::error("Failed to flush Parquet writer: {}", ex.what());
+        return false;
+    }
 }
 
 size_t ParquetMarketDataWriter::file_size() const
@@ -524,12 +601,12 @@ ParquetBatchWriter::ParquetBatchWriter(const std::filesystem::path &base_path, c
             const bool created = std::filesystem::create_directories(base_path_, ec);
             if (ec)
             {
-                spdlog::error("Failed to create directory {}: {}", base_path_.string(), ec.message());
+                spdlog::error("Failed to create directory {}: {}", path_to_utf8_string(base_path_), ec.message());
                 throw std::runtime_error("Failed to create directory: " + ec.message());
             }
             if (created)
             {
-                spdlog::info("Created trading day directory: {}", base_path_.string());
+                spdlog::info("Created trading day directory: {}", path_to_utf8_string(base_path_));
             }
         }
 
@@ -538,17 +615,15 @@ ParquetBatchWriter::ParquetBatchWriter(const std::filesystem::path &base_path, c
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
         const std::tm tm = time_utils::to_china_tm(now);
 
-        // Create timestamped file: YYYYMMDD_HHMMSS_mmm.parquet
         std::string filename =
             std::format("{:04d}{:02d}{:02d}_{:02d}{:02d}{:02d}_{:03d}.parquet", tm.tm_year + 1900, tm.tm_mon + 1,
                         tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, static_cast<int>(ms.count()));
 
-        // Full path: base_path / timestamp.parquet
         current_file_path_ = base_path_ / filename;
 
         writer_ = std::make_unique<ParquetMarketDataWriter>(current_file_path_, config_);
-        spdlog::info("Created Parquet writer in trading day folder: {}", current_file_path_.string());
-        spdlog::info("Trading day: {}, all files will be stored in: {}", trading_day_, base_path_.string());
+        spdlog::info("Created Parquet writer in trading day folder: {}", path_to_utf8_string(current_file_path_));
+        spdlog::info("Trading day: {}, all files will be stored in: {}", trading_day_, path_to_utf8_string(base_path_));
     }
     catch (const std::exception &ex)
     {
@@ -563,41 +638,25 @@ ParquetBatchWriter::~ParquetBatchWriter()
     {
         spdlog::critical("Parquet batch writer did not close cleanly");
     }
-    spdlog::info("ParquetBatchWriter closed. Data saved to: {}", current_file_path_.string());
+    spdlog::info("ParquetBatchWriter closed. Data saved to: {}", path_to_utf8_string(current_file_path_));
 }
 
 bool ParquetBatchWriter::write(const MarketTick &tick)
 {
-    try
+    if (!writer_)
     {
-        if (writer_)
-        {
-            return writer_->write(tick);
-        }
         return false;
     }
-    catch (const std::exception &ex)
-    {
-        spdlog::error("Failed to write market data: {}", ex.what());
-        return false;
-    }
+    return writer_->write(tick);
 }
 
 bool ParquetBatchWriter::flush()
 {
-    try
+    if (!writer_)
     {
-        if (writer_)
-        {
-            writer_->flush();
-        }
         return true;
     }
-    catch (const std::exception &ex)
-    {
-        spdlog::error("Failed to flush writer: {}", ex.what());
-        return false;
-    }
+    return writer_->flush();
 }
 
 bool ParquetBatchWriter::close_all()
@@ -611,20 +670,14 @@ bool ParquetBatchWriter::close_all()
     return success;
 }
 
-size_t ParquetBatchWriter::total_record_count() const
+size_t ParquetBatchWriter::total_record_count() const noexcept
 {
-    if (writer_)
-    {
-        return writer_->record_count();
-    }
-    return 0;
+    return writer_ ? writer_->record_count() : 0;
 }
 
-size_t ParquetBatchWriter::writer_count() const
+size_t ParquetBatchWriter::writer_count() const noexcept
 {
     return writer_ ? 1 : 0;
 }
 
 } // namespace cfmdc
-
-#endif // CFMDC_ENABLE_PARQUET

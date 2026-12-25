@@ -5,11 +5,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <string>
 #include <string_view>
 #include <thread>
-#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -37,6 +37,44 @@
 
 namespace cfmdc
 {
+
+/// @brief Securely zero a memory buffer without dead-store elimination
+inline void secure_zero_memory(void *ptr, size_t len) noexcept
+{
+    if (!ptr || len == 0)
+    {
+        return;
+    }
+#ifdef _WIN32
+    SecureZeroMemory(ptr, len);
+#else
+    volatile unsigned char *vptr = static_cast<volatile unsigned char *>(ptr);
+    for (size_t i = 0; i < len; ++i)
+    {
+        vptr[i] = 0;
+    }
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+}
+
+/// @brief Scrub an entire std::string buffer (including unused capacity) and clear it
+inline void secure_scrub_string(std::string &secret) noexcept
+{
+    const size_t cap = secret.capacity();
+    if (cap > 0)
+    {
+        secret.resize(cap, '\0');
+        secure_zero_memory(secret.data(), cap);
+    }
+    secret.clear();
+}
+
+/// @brief Convert std::filesystem::path to UTF-8 encoded std::string across platforms
+inline std::string path_to_utf8_string(const std::filesystem::path &p)
+{
+    const auto u8 = p.u8string();
+    return std::string(reinterpret_cast<const char *>(u8.data()), u8.size());
+}
 
 /// @brief Emit a CPU pause/yield hint for spin-wait loops
 inline void cpu_relax() noexcept
@@ -127,57 +165,35 @@ inline std::vector<int> available_cpu_cores() noexcept
     return cores;
 }
 
-/// @brief Resolve worker thread core indices against an explicit available-cores list
-/// @param ingest_cfg Configured ingest worker core (-1 = no affinity, -2 = auto, >=0 = manual)
-/// @param parquet_cfg Configured Parquet worker core (-1 = no affinity, -2 = auto, >=0 = manual)
+/// @brief Resolve worker thread core index against an explicit available-cores list
+/// @param worker_cfg Configured worker core (-1 = no affinity, -2 = auto, >=0 = manual)
 /// @param available Sorted list of available CPU core indices
-/// @return Resolved (ingest_core, parquet_core) pair
-inline std::pair<int, int> resolve_worker_cores_for_available(int ingest_cfg, int parquet_cfg,
-                                                              const std::vector<int> &available) noexcept
+/// @return Resolved core index, or -1 if affinity should be disabled
+inline int resolve_worker_core_for_available(int worker_cfg, const std::vector<int> &available) noexcept
 {
-    const auto is_available = [&](int core) noexcept {
-        return core >= 0 && std::find(available.begin(), available.end(), core) != available.end();
-    };
-
-    int ingest_core = -1;
-    int parquet_core = -1;
-
-    if (ingest_cfg >= 0)
+    if (worker_cfg >= 0)
     {
-        ingest_core = is_available(ingest_cfg) ? ingest_cfg : -1;
-    }
-    if (parquet_cfg >= 0)
-    {
-        parquet_core = is_available(parquet_cfg) ? parquet_cfg : -1;
+        return std::find(available.begin(), available.end(), worker_cfg) != available.end() ? worker_cfg : -1;
     }
 
-    const auto pick_auto_core = [&](int excluded_core) noexcept -> int {
+    if (worker_cfg == -2)
+    {
         for (auto it = available.rbegin(); it != available.rend(); ++it)
         {
-            if (*it > 0 && *it != excluded_core)
+            if (*it > 0)
             {
                 return *it;
             }
         }
-        return -1;
-    };
-
-    if (ingest_cfg == -2)
-    {
-        ingest_core = pick_auto_core(parquet_core);
-    }
-    if (parquet_cfg == -2)
-    {
-        parquet_core = pick_auto_core(ingest_core);
     }
 
-    return {ingest_core, parquet_core};
+    return -1;
 }
 
-/// @brief Resolve configured ingest and Parquet worker cores against current process affinity
-inline std::pair<int, int> resolve_worker_cores(int ingest_cfg, int parquet_cfg) noexcept
+/// @brief Resolve configured worker core against current process affinity
+inline int resolve_worker_core(int worker_cfg) noexcept
 {
-    return resolve_worker_cores_for_available(ingest_cfg, parquet_cfg, available_cpu_cores());
+    return resolve_worker_core_for_available(worker_cfg, available_cpu_cores());
 }
 
 /// @brief Set thread affinity to a specific CPU core
@@ -201,7 +217,6 @@ template <typename ThreadType> inline bool set_thread_affinity(ThreadType &threa
     DWORD_PTR mask = (static_cast<DWORD_PTR>(1) << core_index);
     return SetThreadAffinityMask(thread.native_handle(), mask) != 0;
 #else
-    // Linux CPU_SET supports larger number of cores, but we still do a basic check
     if (core_index >= CPU_SETSIZE)
     {
         return false;
@@ -246,14 +261,6 @@ inline bool is_valid_ctp_price(double price) noexcept
     return std::isfinite(price) && price < (INVALID_PRICE * 0.5) && price > -(INVALID_PRICE * 0.5);
 }
 
-/// @brief Clean invalid price values
-/// @param price Raw price value
-/// @return Cleaned price (0.0 if invalid)
-inline double clean_price(double price) noexcept
-{
-    return is_valid_ctp_price(price) ? price : 0.0;
-}
-
 /// @brief Validate that a trading day string is exactly 8 ASCII digits (YYYYMMDD)
 inline bool is_valid_trading_day(std::string_view s) noexcept
 {
@@ -271,7 +278,7 @@ inline bool is_valid_trading_day(std::string_view s) noexcept
     return true;
 }
 
-/// @brief Validate that an instrument ID is safe for filenames, logs, and CSV cells
+/// @brief Validate that an instrument ID is safe for identifiers, logs, and storage cells
 inline bool is_safe_instrument_id(std::string_view s) noexcept
 {
     if (s.empty() || s.size() > 63)
@@ -298,6 +305,47 @@ inline bool is_safe_instrument_id(std::string_view s) noexcept
     }
 
     return s.find("..") == std::string_view::npos;
+}
+
+/// @brief Validate that an exchange ID contains only safe ASCII identifier characters (empty allowed)
+inline bool is_safe_exchange_id(std::string_view s) noexcept
+{
+    if (s.size() > 8)
+    {
+        return false;
+    }
+    for (const char ch : s)
+    {
+        const auto c = static_cast<unsigned char>(ch);
+        const bool ok =
+            (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// @brief Strip control characters (newlines, CR, ANSI escapes) from untrusted strings before logging
+inline std::string sanitize_for_log(std::string_view input, size_t max_len = 256)
+{
+    std::string out;
+    const size_t limit = (std::min)(input.size(), max_len);
+    out.reserve(limit);
+    for (size_t i = 0; i < limit; ++i)
+    {
+        const auto c = static_cast<unsigned char>(input[i]);
+        if (c < 0x20 || c == 0x7F)
+        {
+            out.push_back('?');
+        }
+        else
+        {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
 }
 
 /// @brief Check whether a byte sequence is already valid UTF-8
@@ -381,8 +429,7 @@ inline std::string gbk_to_utf8(std::string_view input)
     std::wstring wide_str(static_cast<size_t>(wide_len), L'\0');
     MultiByteToWideChar(kCodePageGBK, 0, input.data(), static_cast<int>(input.size()), wide_str.data(), wide_len);
 
-    const int utf8_len =
-        WideCharToMultiByte(CP_UTF8, 0, wide_str.data(), wide_len, nullptr, 0, nullptr, nullptr);
+    const int utf8_len = WideCharToMultiByte(CP_UTF8, 0, wide_str.data(), wide_len, nullptr, 0, nullptr, nullptr);
     if (utf8_len <= 0)
     {
         return std::string(input);
@@ -420,7 +467,7 @@ inline CtpError check_response(CThostFtdcRspInfoField *pRspInfo)
 {
     if (pRspInfo && pRspInfo->ErrorID != 0)
     {
-        return CtpError{pRspInfo->ErrorID, gbk_to_utf8(bounded_sv(pRspInfo->ErrorMsg))};
+        return CtpError{pRspInfo->ErrorID, sanitize_for_log(gbk_to_utf8(bounded_sv(pRspInfo->ErrorMsg)))};
     }
     return CtpError{0, ""};
 }

@@ -325,14 +325,12 @@ TEST_CASE("SubscriptionTracker non-blocking reconnect re-subscription state mach
         REQUIRE(calls == 2);
         REQUIRE_FALSE(tracker.has_resubscription_failure());
 
-        REQUIRE(tracker.poll_resubscribe(send_fn, false, t0 + 400ms) ==
-                SubscriptionTracker::ResubscribeState::Failed);
+        REQUIRE(tracker.poll_resubscribe(send_fn, false, t0 + 400ms) == SubscriptionTracker::ResubscribeState::Failed);
         REQUIRE(calls == 3);
         REQUIRE(tracker.has_resubscription_failure());
 
         // Subsequent polls remain Failed with no further calls
-        REQUIRE(tracker.poll_resubscribe(send_fn, false, t0 + 10s) ==
-                SubscriptionTracker::ResubscribeState::Failed);
+        REQUIRE(tracker.poll_resubscribe(send_fn, false, t0 + 10s) == SubscriptionTracker::ResubscribeState::Failed);
         REQUIRE(calls == 3);
     }
 

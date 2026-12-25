@@ -37,17 +37,16 @@ struct MarketTick
     std::array<int32_t, 5> bid_volume{};
     std::array<int32_t, 5> ask_volume{};
 
-    char trading_day[9]{};
-    char action_day[9]{};
-    char update_time[9]{};
-    char exchange_id[9]{};
-    char instrument_id[64]{};
+    char trading_day[sizeof(TThostFtdcDateType)]{};
+    char action_day[sizeof(TThostFtdcDateType)]{};
+    char update_time[sizeof(TThostFtdcTimeType)]{};
+    char exchange_id[sizeof(TThostFtdcExchangeIDType)]{};
+    // Full 81-byte CTP capacity prevents silent truncation before is_safe_instrument_id validation
+    char instrument_id[sizeof(TThostFtdcInstrumentIDType)]{};
 
-    /// @brief Construct a MarketTick from a raw CTP depth market data field
-    static MarketTick from_ctp(const CThostFtdcDepthMarketDataField &raw) noexcept
+    /// @brief Populate an existing MarketTick slot directly in-place from raw CTP market data
+    static void populate_from_ctp(MarketTick &tick, const CThostFtdcDepthMarketDataField &raw) noexcept
     {
-        MarketTick tick;
-
         tick.last_price = raw.LastPrice;
         tick.pre_settlement_price = raw.PreSettlementPrice;
         tick.pre_close_price = raw.PreClosePrice;
@@ -85,7 +84,13 @@ struct MarketTick
         safe_copy_bounded(tick.update_time, raw.UpdateTime);
         safe_copy_bounded(tick.exchange_id, raw.ExchangeID);
         safe_copy_bounded(tick.instrument_id, raw.InstrumentID);
+    }
 
+    /// @brief Construct a MarketTick from a raw CTP depth market data field
+    static MarketTick from_ctp(const CThostFtdcDepthMarketDataField &raw) noexcept
+    {
+        MarketTick tick;
+        populate_from_ctp(tick, raw);
         return tick;
     }
 };
